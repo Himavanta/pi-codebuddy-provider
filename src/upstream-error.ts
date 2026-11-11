@@ -40,6 +40,29 @@ const CODE_HINTS: Record<number, string> = {
 
 const LANGUAGES = ['zh', 'zh-hant', 'en'] as const
 
+/**
+ * 上下文溢出的模式。命中时必须把英文原文（上游 msg）保留在文案里。
+ *
+ * pi 靠 `isContextOverflow()` 的错误文案正则来触发自动压缩（pi-ai
+ * utils/overflow.js: `/prompt (?:is )?too long/i` 等）。CodeBuddy 的 11115 原文
+ * `prompt is too long: N tokens > 1048576 maximum` 本来能匹配，但我们优先取
+ * `displayMsg`（中文「内容过长，请精简或新建任务」）会把该子串换掉，于是 pi
+ * 既看不出是溢出、也不会压缩重试，直接报错。
+ * 故溢出类错误一律保留英文原文。
+ */
+const OVERFLOW_PATTERNS = [
+  /prompt (?:is )?too long/i,
+  /exceeds (?:the )?context window/i,
+  /maximum context length/i,
+  /too many tokens/i,
+  /input is too long/i
+] as const
+
+/** 文案是否表示上下文溢出（此时不能丢掉英文原文） */
+export function isContextOverflowText(text: string): boolean {
+  return OVERFLOW_PATTERNS.some((p) => p.test(text))
+}
+
 /** 从多语言字段取第一个非空文案 */
 function pickText(value: unknown): string | undefined {
   if (typeof value === 'string') return value.trim() || undefined
@@ -90,11 +113,22 @@ export function parseUpstreamError(text: string): UpstreamError {
  * 结构化的上游错误优先用 displayMsg（给用户的结论），其次 msg；
  * 再附一条可操作建议：已知错误码的内置提示优先于上游 displayTips。
  * 非结构化（HTML / 纯文本）只给状态码与截断原文，避免把标签塞给用户。
+ *
+ * 例外：上下文溢出时必须保留英文原文——pi 靠这段正则判断溢出并自动压缩，
+ * 换成 displayMsg 的中文会让 pi 认不出，从而直接报错而不恢复（见 OVERFLOW_PATTERNS）。
  */
 export function formatUpstreamError(info: UpstreamError, status: number, raw: string): string {
   if (!info.structured) return formatUnstructured(status, raw)
   const codeSuffix = info.code === undefined ? '' : `（上游错误码 ${info.code}）`
-  const lines = [`codebuddy: ${info.display ?? info.msg ?? '上游请求失败'}${codeSuffix}`]
+  const original = info.msg?.trim() || ''
+  // 溢出：英文原文打头（pi 正则需匹配）+ 本地化说明另起一行（用户可读）
+  if (isContextOverflowText(original) || isContextOverflowText(raw)) {
+    const head = `codebuddy: ${original || info.display || '上游请求失败'}${codeSuffix}`
+    const localized = info.display && info.display !== original ? [info.display] : []
+    const advice = hintFor(info.code) ?? info.tips
+    return [head, ...localized, ...(advice ? [advice] : [])].join('\n')
+  }
+  const lines = [`codebuddy: ${info.display ?? original ?? '上游请求失败'}${codeSuffix}`]
   const advice = hintFor(info.code) ?? info.tips
   if (advice) lines.push(advice)
   return lines.join('\n')
