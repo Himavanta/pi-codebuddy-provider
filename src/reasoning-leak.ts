@@ -15,6 +15,7 @@
 //     → 边界：之前的文本判为 reasoning，之后的文本判为正文。
 //   - 其余裸标记（`...` / `...` / `...`）→ 仅删除标记本身，不改变文本归属。
 import type { Logger } from './log.ts'
+import { createSseLineReader } from './sse-lines.ts'
 
 /** 可能出现的思考分隔符（词干），用于整段匹配与"半个标记"预判。 */
 const WORDS = ['think', 'thinking', 'thought', 'reasoning'] as const
@@ -179,29 +180,6 @@ function flushPending(
 }
 
 /** 按 `\n` 切分的增量行缓冲（SSE 行以 \n 结尾，跨 chunk 可能拆行）。 */
-function createSseLineReader(decoder: TextDecoder) {
-  let buf = ''
-  return {
-    /** 追加一个 chunk，返回其中已完整的行。 */
-    push(chunk: Uint8Array): string[] {
-      buf += decoder.decode(chunk, { stream: true })
-      const lines: string[] = []
-      let idx: number
-      while ((idx = buf.indexOf('\n')) >= 0) {
-        lines.push(buf.slice(0, idx))
-        buf = buf.slice(idx + 1)
-      }
-      return lines
-    },
-    /** 流结束：返回剩余未换行的尾巴（可能为空串）。 */
-    end(): string {
-      const rest = buf + decoder.decode()
-      buf = ''
-      return rest
-    }
-  }
-}
-
 /**
  * 包一层 SSE 字节流：按行处理（SSE 行以 \n 结尾），非 `data:` 行原样透传。
  * 流结束时把暂扣的 `pending` 以一条额外 SSE 事件补发（`[DONE]` 之后不再补发）。

@@ -1,11 +1,12 @@
 // 自定义 fetch 拦截器（编排层）：路径匹配 → 认证注入 → 401/403 刷新重试 →
-// 11133 / 429 策略调用 → SSE 思考泄漏改写。
+// 11133 / 429 策略调用 → SSE finish_reason 归一化 → SSE 思考泄漏改写。
 //
 // 具体策略实现已拆分：
 //   - http-utils.ts    通用 HTTP 原语（URL 归一、响应构造、可中止等待）
 //   - retry-policy.ts  上游错误状态策略（429 限流、11133 瞬时 400）
 import type { AuthState } from './auth-state.ts'
 import type { CodeBuddyConfig, ServerInfo } from './config.ts'
+import { normalizeFinishReasonStream } from './finish-reason.ts'
 import { headersWithoutEntity, jsonResponse, resolveRequestUrl } from './http-utils.ts'
 import type { Identity, JwtPayload } from './jwt.ts'
 import type { Logger } from './log.ts'
@@ -189,14 +190,17 @@ export function createAuthFetch(deps: AuthFetchDeps) {
 
   /** 上游会把模型的思考草稿混进 delta.content 并留下 `</think:会话id>` 闭合标记；
    *  pi-ai 只从 reasoning_content 建 thinking 块，故在 SSE 层把标记之前的文本改写过去。 */
-  function rewriteSseIfNeeded(response: Response): Response {
+  /** 上游 SSE：先归一化非标准 finish_reason（与改写开关无关），再按需改写思考泄漏。 */
+  function wrapSseResponse(response: Response): Response {
     const isSse = isEventStreamResponse(response.headers.get('content-type'))
-    if (!cfg.rewriteLeakedReasoning || !response.body || !isSse) return response
-    const state = createLeakState()
-    const wrapped = rewriteLeakedReasoningStream(response.body, state, (s) =>
-      summarizeLeakRewrite(s, logger)
-    )
-    return new Response(wrapped as unknown as BodyInit, {
+    if (!isSse || !response.body) return response
+    // finish_reason：协议兼容层，必须常开——否则 abort 等私有值会让 pi-ai 报错
+    let body: ReadableStream<Uint8Array> = normalizeFinishReasonStream(response.body)
+    if (cfg.rewriteLeakedReasoning) {
+      const state = createLeakState()
+      body = rewriteLeakedReasoningStream(body, state, (s) => summarizeLeakRewrite(s, logger))
+    }
+    return new Response(body as unknown as BodyInit, {
       status: response.status,
       statusText: response.statusText,
       headers: headersWithoutEntity(response.headers)
@@ -226,6 +230,6 @@ export function createAuthFetch(deps: AuthFetchDeps) {
       response = outcome.response
     }
     if (!response.ok) return normalizeErrorResponse(response, transient.lastText, init)
-    return rewriteSseIfNeeded(response)
+    return wrapSseResponse(response)
   }
 }
