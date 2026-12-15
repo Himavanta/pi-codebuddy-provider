@@ -269,12 +269,25 @@ async function buildImageParams(
   // 不限就不传（让上游用默认）。
   if (typeof opt?.n === 'number' && Number.isInteger(opt.n) && opt.n >= 1) params.n = opt.n
   // 参考图（ImageContent 块）→ 上传拿 file_key → 放进 references
+  //
+  // 也支持在 image 块上直接带 artifact（尚未上传的引用）：
+  //   { type: 'image', data: '', mimeType: '', artifact: { task_id, index } }
+  // codemode 的 checkImagesContext 只校验必需字段（data / mimeType 为字符串），
+  // 额外字段会原样透传到这里；优先用 artifact（免重传）。
   const images = context.input.filter((b): b is ImageContent => b.type === 'image')
   if (images.length > 0) {
     const refs = await Promise.all(
-      images.map(async (img) => ({
-        file_key: await uploadReference(deps, img, signal, fetchFn)
-      }))
+      images.map(async (img) => {
+        const artifact = (img as { artifact?: { task_id?: string; index?: number } }).artifact
+        if (
+          artifact &&
+          typeof artifact.task_id === 'string' &&
+          typeof artifact.index === 'number'
+        ) {
+          return { artifact: { task_id: artifact.task_id, index: artifact.index } }
+        }
+        return { file_key: await uploadReference(deps, img, signal, fetchFn) }
+      })
     )
     params.references = refs
   }
@@ -399,7 +412,8 @@ export async function generateImagesWith(
       }
     }
     const output = await artifactsToBlocks(finished, signal, fetchFn)
-    return { ...base, output, stopReason: 'stop' }
+    // task_id 记为 responseId：调用方可把它当作下次的 artifact 引用（见 buildImageParams）
+    return { ...base, output, stopReason: 'stop', responseId: finished.task_id }
   } catch (e) {
     const aborted = signal?.aborted === true || (e instanceof Error && e.message === 'aborted')
     return {

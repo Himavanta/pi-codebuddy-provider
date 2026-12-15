@@ -494,3 +494,132 @@ describe('图生图 / 参考图（img2img）', () => {
     expect((submit?.body.params.references ?? []).length).toBe(2)
   })
 })
+
+describe('artifact 引用（引用上次生成结果当参考图）', () => {
+  function mockWithReferences() {
+    const calls: Array<{ url: string; body?: any }> = []
+    const fetchMock = vi.fn(async (url: string, init?: any) => {
+      calls.push({ url, body: init?.body ? JSON.parse(init.body) : undefined })
+      if (url.endsWith('/miora/v1/tasks')) {
+        return jsonResponse({
+          code: 0,
+          data: {
+            task_id: 'mmt_new',
+            status: 'succeeded',
+            artifacts: [{ kind: 'image', url: 'https://cdn.test/out.png', mime_type: 'image/png' }]
+          }
+        })
+      }
+      return new Response(Buffer.from([1]), {
+        status: 200,
+        headers: { 'content-type': 'image/png' }
+      })
+    })
+    return { calls, fetchMock }
+  }
+
+  it('image 块带 artifact → 直接引用，不上传', async () => {
+    const { calls, fetchMock } = mockWithReferences()
+    const r = await generateImagesWith(
+      { accessToken: 'tok', server: SERVER, modelId: 'hy-image-3.5' },
+      {
+        input: [
+          { type: 'text', text: 'make it red' },
+          {
+            type: 'image',
+            data: '',
+            mimeType: 'image/png',
+            artifact: { task_id: 'mmt_prev', index: 0 }
+          } as any
+        ]
+      },
+      undefined,
+      undefined,
+      fetchMock as any
+    )
+    expect(r.stopReason).toBe('stop')
+    const submit = calls.find((c) => c.url.endsWith('/miora/v1/tasks'))
+    expect(submit?.body.params.references).toEqual([
+      { artifact: { task_id: 'mmt_prev', index: 0 } }
+    ])
+    // 不应该发起 /uploads
+    expect(calls.some((c) => c.url.endsWith('/uploads'))).toBe(false)
+  })
+
+  it('没有 artifact → 走上传路径', async () => {
+    const calls: any[] = []
+    const fetchMock = vi.fn(async (url: string, init?: any) => {
+      calls.push({ url, body: init?.body ? JSON.parse(init.body) : undefined })
+      if (url.endsWith('/miora/v1/uploads')) {
+        return jsonResponse({
+          code: 0,
+          data: { file_key: 'fk-x', reused: true }
+        })
+      }
+      if (url.endsWith('/miora/v1/tasks')) {
+        return jsonResponse({
+          code: 0,
+          data: { task_id: 't', status: 'succeeded', artifacts: [] }
+        })
+      }
+      return new Response(Buffer.from([1]), { status: 200 })
+    })
+    await generateImagesWith(
+      { accessToken: 'tok', server: SERVER, modelId: 'hy-image-3.5' },
+      {
+        input: [
+          { type: 'text', text: 'x' },
+          { type: 'image', data: Buffer.from([1]).toString('base64'), mimeType: 'image/png' }
+        ]
+      },
+      undefined,
+      undefined,
+      fetchMock as any
+    )
+    expect(calls.some((c) => c.url.endsWith('/uploads'))).toBe(true)
+    const submit = calls.find((c) => c.url.endsWith('/miora/v1/tasks'))
+    expect(submit.body.params.references).toEqual([{ file_key: 'fk-x' }])
+  })
+
+  it('artifact 缺 task_id 或缺 index → 回退走上传', async () => {
+    const calls: any[] = []
+    const fetchMock = vi.fn(async (url: string, init?: any) => {
+      calls.push({ url, body: init?.body ? JSON.parse(init.body) : undefined })
+      if (url.endsWith('/miora/v1/uploads'))
+        return jsonResponse({ code: 0, data: { file_key: 'fk', reused: true } })
+      if (url.endsWith('/miora/v1/tasks'))
+        return jsonResponse({ code: 0, data: { task_id: 't', status: 'succeeded', artifacts: [] } })
+      return new Response('', { status: 200 })
+    })
+    await generateImagesWith(
+      { accessToken: 'tok', server: SERVER, modelId: 'hy-image-3.5' },
+      {
+        input: [
+          { type: 'text', text: 'x' },
+          {
+            type: 'image',
+            data: Buffer.from([1]).toString('base64'),
+            mimeType: 'image/png',
+            artifact: { task_id: 'only-id' }
+          } as any
+        ]
+      },
+      undefined,
+      undefined,
+      fetchMock as any
+    )
+    expect(calls.some((c) => c.url.endsWith('/uploads'))).toBe(true)
+  })
+
+  it('成功结果的 responseId = task_id（供下次 artifact 引用）', async () => {
+    const { fetchMock } = mockWithReferences()
+    const r = await generateImagesWith(
+      { accessToken: 'tok', server: SERVER, modelId: 'hy-image-3.5' },
+      { input: [{ type: 'text', text: 'x' }] },
+      undefined,
+      undefined,
+      fetchMock as any
+    )
+    expect(r.responseId).toBe('mmt_new')
+  })
+})
