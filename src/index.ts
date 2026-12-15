@@ -42,7 +42,7 @@ import {
 import { resolveIdentity, decodeJwtPayload } from './jwt.ts'
 import { createLogger } from './log.ts'
 import { LRUMap } from './lru.ts'
-import { readCachedModels, writeCachedModels } from './model-cache.ts'
+import { readCachedModels, readCachedImageModels, writeCachedModels } from './model-cache.ts'
 import {
   fetchRemoteModels,
   remoteModelToPi,
@@ -172,7 +172,7 @@ export default async function codebuddyExtension(pi: ExtensionAPI) {
   function modelsFromRemote(remote: RemoteModel[]) {
     return remote.map(remoteModelToPi)
   }
-  /** 生图模型（miora-media image.generate）：异步发现，未到位时为空数组 */
+  /** 生图模型（miora-media image.generate）：启动先用缓存作种子，后台再发现 */
   let imageModels: MioraImageModel[] = []
 
   /** 发现生图模型并重新注册（失败静默：chat 模型不受影响，只少生图能力） */
@@ -182,6 +182,7 @@ export default async function codebuddyExtension(pi: ExtensionAPI) {
       if (list.length === 0) return
       imageModels = list
       register(registeredModels)
+      await writeCachedModels([], list)
     } catch {
       /* 生图是附加能力，失败不报错也不影响 chat */
     }
@@ -194,6 +195,8 @@ export default async function codebuddyExtension(pi: ExtensionAPI) {
   // 刻意不打日志：命中缓存是常规路径，每次启动都打印会污染 TUI/print 输出
   const cachedModels = await readCachedModels()
   let registeredModels = cachedModels.length ? cachedModels : fallbackModels()
+  // 生图模型同样先用缓存作种子，避免启动到发现完成之间这段空窗（reload 后也会立刻有）
+  imageModels = await readCachedImageModels()
 
   /**
    * 发现模型并转为 Pi 模型配置。
