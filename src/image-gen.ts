@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto'
+
 // 生图：miora-media 服务（codebuddy 的 ImageGen 后端）
 //
 // 端点：GET {server}/miora/v1/capabilities → 拿到 image.generate 的模型清单
@@ -243,7 +245,17 @@ async function waitForTask(
 }
 
 /** 把上游 `ImagesOptions`（只有 aspectRatio/size）转成 miora 的 params */
-function buildImageParams(context: ImagesContext, options?: ImagesOptions) {
+/**
+ * 构造 /tasks 的 params。若 input 里有 image 块（img2img / 参考图），先上传它们拿到
+ * file_key，再放进 references。
+ */
+async function buildImageParams(
+  context: ImagesContext,
+  options: ImagesOptions | undefined,
+  deps: { accessToken: string; server: ServerInfo },
+  signal?: AbortSignal,
+  fetchFn?: FetchLike
+): Promise<Record<string, unknown>> {
   const prompt = context.input
     .filter((b): b is TextContent => b.type === 'text')
     .map((b) => b.text)
@@ -256,7 +268,63 @@ function buildImageParams(context: ImagesContext, options?: ImagesOptions) {
   // n：上游 params_schema 里是 integer，minimum 1。只在给了合法正整数时传，
   // 不限就不传（让上游用默认）。
   if (typeof opt?.n === 'number' && Number.isInteger(opt.n) && opt.n >= 1) params.n = opt.n
+  // 参考图（ImageContent 块）→ 上传拿 file_key → 放进 references
+  const images = context.input.filter((b): b is ImageContent => b.type === 'image')
+  if (images.length > 0) {
+    const refs = await Promise.all(
+      images.map(async (img) => ({
+        file_key: await uploadReference(deps, img, signal, fetchFn)
+      }))
+    )
+    params.references = refs
+  }
   return params
+}
+
+/** img2img / 参考图：先上传得到 file_key，再作为 references 提交。 */
+interface UploadResponse {
+  media_id?: string
+  file_key?: string
+  reused?: boolean
+  upload?: { url?: string; method?: string; headers?: Record<string, string> }
+  expires_at?: number
+}
+
+/**
+ * 上传一张参考图，返回 file_key。
+ *
+ * 两步：POST /uploads（带 mime_type / bytes / sha256）→ 得到 upload.url 与 headers，
+ * 若不 reused 则 PUT 二进制到该 URL（与客户端 miora-media upload 一致）。
+ */
+export async function uploadReference(
+  deps: { accessToken: string; server: ServerInfo },
+  image: { data: string; mimeType: string },
+  signal?: AbortSignal,
+  fetchFn?: FetchLike
+): Promise<string> {
+  const { accessToken, server } = deps
+  const buf = Buffer.from(image.data, 'base64')
+  const sha256 = createHash('sha256').update(buf).digest('hex')
+  const up = await mioraCall<UploadResponse>(
+    accessToken,
+    server,
+    '/uploads',
+    { method: 'POST', body: { mime_type: image.mimeType, bytes: buf.length, sha256 } },
+    signal,
+    undefined,
+    fetchFn
+  )
+  if (!up?.file_key) throw new Error('上传未返回 file_key')
+  if (up.reused) return up.file_key
+  if (!up.upload?.url) throw new Error('上传未返回 upload url')
+  const res = await (fetchFn ?? (fetch as unknown as FetchLike))(up.upload.url, {
+    method: up.upload.method || 'PUT',
+    headers: up.upload.headers ?? {},
+    body: buf,
+    signal
+  })
+  if (!res.ok) throw new Error(`上传参考图失败（HTTP ${res.status}）`)
+  return up.file_key
 }
 
 /** 把任务产物抓成 pi 的 ImageContent（base64）；非图片或已过期则跳过 */
@@ -301,7 +369,13 @@ export async function generateImagesWith(
     timestamp: Date.now()
   }
   try {
-    const params = buildImageParams(context, options)
+    const params = await buildImageParams(
+      context,
+      options,
+      { accessToken, server },
+      signal,
+      fetchFn
+    )
     if (!params.prompt) return { ...base, stopReason: 'error', errorMessage: '缺少 prompt' }
     const idempotencyKey = `${modelId}-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
     const submitted = await mioraCall<MioraTask>(

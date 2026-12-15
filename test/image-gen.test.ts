@@ -14,7 +14,8 @@ import {
   fetchImageModels,
   fetchVideoModels,
   generateImagesWith,
-  toPiImageModels
+  toPiImageModels,
+  uploadReference
 } from '../src/image-gen.ts'
 
 const SERVER = { url: 'https://cb.test', domain: 'www.codebuddy.cn' }
@@ -360,5 +361,136 @@ describe('fetchVideoModels', () => {
 
   it('VIDEO_CAPABILITY 常量为 video.generate', () => {
     expect(VIDEO_CAPABILITY).toBe('video.generate')
+  })
+})
+
+describe('图生图 / 参考图（img2img）', () => {
+  /** 打桩 fetch：/uploads → 给 upload.url；PUT → 200；/tasks → succeeded */
+  function mockImg2Img() {
+    const calls: Array<{ url: string; method?: string; body?: any }> = []
+    const fetchMock = vi.fn(async (url: string, init?: any) => {
+      calls.push({
+        url,
+        method: init?.method,
+        body: typeof init?.body === 'string' ? JSON.parse(init.body) : init?.body
+      })
+      if (url.endsWith('/miora/v1/uploads')) {
+        return jsonResponse({
+          code: 0,
+          data: {
+            file_key: 'fk-1',
+            reused: false,
+            upload: {
+              url: 'https://cos.test/put',
+              method: 'PUT',
+              headers: { 'Content-Type': 'image/png' }
+            }
+          }
+        })
+      }
+      if (url === 'https://cos.test/put') return new Response('', { status: 200 })
+      if (url.endsWith('/miora/v1/tasks')) {
+        return jsonResponse({
+          code: 0,
+          data: {
+            task_id: 't1',
+            status: 'succeeded',
+            artifacts: [{ kind: 'image', url: 'https://cdn.test/a.png', mime_type: 'image/png' }]
+          }
+        })
+      }
+      return new Response(Buffer.from([1]), {
+        status: 200,
+        headers: { 'content-type': 'image/png' }
+      })
+    })
+    return { calls, fetchMock }
+  }
+
+  it('uploadReference：POST /uploads 后 PUT 二进制，返回 file_key', async () => {
+    const { calls, fetchMock } = mockImg2Img()
+    const fk = await uploadReference(
+      { accessToken: 'tok', server: SERVER },
+      { data: Buffer.from([1, 2, 3]).toString('base64'), mimeType: 'image/png' },
+      undefined,
+      fetchMock as any
+    )
+    expect(fk).toBe('fk-1')
+    const up = calls.find((c) => c.url.endsWith('/uploads'))
+    expect(up?.body).toMatchObject({ mime_type: 'image/png', bytes: 3 })
+    expect(up?.body.sha256).toHaveLength(64)
+    const put = calls.find((c) => c.url === 'https://cos.test/put')
+    expect(put?.method).toBe('PUT')
+  })
+
+  it('uploadReference：reused 时不再 PUT', async () => {
+    const calls: string[] = []
+    const fetchMock = vi.fn(async (url: string) => {
+      calls.push(url)
+      return jsonResponse({
+        code: 0,
+        data: { file_key: 'fk-reused', reused: true }
+      })
+    })
+    const fk = await uploadReference(
+      { accessToken: 'tok', server: SERVER },
+      { data: Buffer.from([1]).toString('base64'), mimeType: 'image/png' },
+      undefined,
+      fetchMock as any
+    )
+    expect(fk).toBe('fk-reused')
+    expect(calls).toHaveLength(1)
+  })
+
+  it('带图片块 → 上传并写入 params.references[].file_key', async () => {
+    const { calls, fetchMock } = mockImg2Img()
+    const r = await generateImagesWith(
+      { accessToken: 'tok', server: SERVER, modelId: 'hy-image-3.5' },
+      {
+        input: [
+          { type: 'text', text: 'change to blue' },
+          { type: 'image', data: Buffer.from([9]).toString('base64'), mimeType: 'image/png' }
+        ]
+      },
+      undefined,
+      undefined,
+      fetchMock as any
+    )
+    expect(r.stopReason).toBe('stop')
+    const submit = calls.find((c) => c.url.endsWith('/miora/v1/tasks'))
+    expect(submit?.body.params.references).toEqual([{ file_key: 'fk-1' }])
+    expect(submit?.body.params.prompt).toBe('change to blue')
+  })
+
+  it('无图片块 → 不带 references 字段', async () => {
+    const { calls, fetchMock } = mockImg2Img()
+    await generateImagesWith(
+      { accessToken: 'tok', server: SERVER, modelId: 'hy-image-3.5' },
+      { input: [{ type: 'text', text: 'plain' }] },
+      undefined,
+      undefined,
+      fetchMock as any
+    )
+    const submit = calls.find((c) => c.url.endsWith('/miora/v1/tasks'))
+    expect('references' in (submit?.body.params ?? {})).toBe(false)
+  })
+
+  it('多张参考图 → 各自上传，references 数量对应', async () => {
+    const { calls, fetchMock } = mockImg2Img()
+    await generateImagesWith(
+      { accessToken: 'tok', server: SERVER, modelId: 'hy-image-3.5' },
+      {
+        input: [
+          { type: 'text', text: 'merge' },
+          { type: 'image', data: Buffer.from([1]).toString('base64'), mimeType: 'image/png' },
+          { type: 'image', data: Buffer.from([2]).toString('base64'), mimeType: 'image/png' }
+        ]
+      },
+      undefined,
+      undefined,
+      fetchMock as any
+    )
+    const submit = calls.find((c) => c.url.endsWith('/miora/v1/tasks'))
+    expect((submit?.body.params.references ?? []).length).toBe(2)
   })
 })
