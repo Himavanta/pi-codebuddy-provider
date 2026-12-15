@@ -21,11 +21,17 @@ import { CONFIG_DIR_NAME } from '@earendil-works/pi-coding-agent'
 
 import type { PiModelConfig } from './models.ts'
 
-/** 生图模型缓存。只需要 id 与显示名，不用存整套 capabilities（那会多 8KB）。 */
-export interface CachedImageModel {
+/** 多模态模型缓存（生图 / 生视频共用：只需要 id 与显示名，不存 8.7KB 的 capabilities） */
+export interface CachedMediaModel {
   model_id: string
   label?: string
 }
+
+/** @deprecated 旧名，保留导出供已有引用使用 */
+export type CachedImageModel = CachedMediaModel
+
+/** 旧版缓存字段 `imageModels` 对应的 capability key */
+const LEGACY_IMAGE_CAPABILITY = 'image.generate'
 
 const CACHE_VERSION = 1
 // 缓存过期只用于日志提示；过期后仍会作为启动种子使用（有 15 个模型好过只有 auto）
@@ -35,8 +41,10 @@ interface CacheDocument {
   version: number
   updatedAt: number
   models: PiModelConfig[]
-  /** 生图模型（miora-media）。旧缓存文件无此字段，按空处理。 */
-  imageModels?: CachedImageModel[]
+  /** 按 capability key 分桶的多模态模型（image.generate / video.generate） */
+  mediaModels?: Record<string, CachedMediaModel[]>
+  /** 旧版字段：仅生图。新代码读写 mediaModels，此处只读兼容旧缓存文件 */
+  imageModels?: CachedMediaModel[]
 }
 
 export function getModelCachePath(): string {
@@ -49,7 +57,7 @@ function isValidModel(value: unknown): value is PiModelConfig {
   return typeof m.id === 'string' && m.id.length > 0
 }
 
-function isValidImageModel(value: unknown): value is CachedImageModel {
+function isValidMediaModel(value: unknown): value is CachedMediaModel {
   if (typeof value !== 'object' || value === null) return false
   const m = value as Record<string, unknown>
   return typeof m.model_id === 'string' && m.model_id.length > 0
@@ -85,13 +93,29 @@ export async function readCachedModels(): Promise<PiModelConfig[]> {
 }
 
 /**
- * 读取缓存的生图模型（miora-media image.generate）。
- * 与 chat 共用同一份缓存文件；旧文件没有该字段时返回 []。永不抛错。
+ * 读取某个 capability 的多模态模型缓存。
+ * 旧缓存文件只存了 imageModels（无 mediaModels），读 image.generate 时兜底到它。
  */
-export async function readCachedImageModels(): Promise<CachedImageModel[]> {
+export async function readCachedMediaModels(capability: string): Promise<CachedMediaModel[]> {
   const parsed = await readDocument()
-  if (!parsed || !Array.isArray(parsed.imageModels)) return []
-  return parsed.imageModels.filter(isValidImageModel)
+  if (!parsed) return []
+  const bucket = parsed.mediaModels?.[capability]
+  if (Array.isArray(bucket)) return bucket.filter(isValidMediaModel)
+  // 旧格式兼容：只有 imageModels 一个字段
+  if (capability === LEGACY_IMAGE_CAPABILITY && Array.isArray(parsed.imageModels)) {
+    return parsed.imageModels.filter(isValidMediaModel)
+  }
+  return []
+}
+
+/** 读缓存的生图模型（image.generate）。永不抛错。 */
+export function readCachedImageModels(): Promise<CachedMediaModel[]> {
+  return readCachedMediaModels(LEGACY_IMAGE_CAPABILITY)
+}
+
+/** 读缓存的生视频模型（video.generate）。永不抛错。 */
+export function readCachedVideoModels(): Promise<CachedMediaModel[]> {
+  return readCachedMediaModels('video.generate')
 }
 
 /**
@@ -107,24 +131,42 @@ let writeQueue: Promise<void> = Promise.resolve()
 /**
  * 写入缓存（先写临时文件再 rename，避免读到半截内容）。永不抛错。
  *
- * chat 与生图分开写：`models` 为空时不写（避免用空列表覆盖有效缓存）；
- * 不传的字段保留缓存里已有的值（不会因 chat 刷新而抹掉生图缓存）。
+ * chat 与多模态分开写：`models` 为空时不写（避免用空列表覆盖有效缓存）；
+ * `mediaModels` 里没传的 capability 桶保留旧值（不会因聊天刷新而抹掉生图 / 生视频缓存）。
  */
 export async function writeCachedModels(
   models: PiModelConfig[],
-  imageModels?: CachedImageModel[]
+  mediaModels?: Record<string, CachedMediaModel[]>
 ): Promise<void> {
-  if (!models?.length && !imageModels?.length) return
+  const provided = mediaModels ?? {}
+  if (!models?.length && Object.keys(provided).length === 0) return
   const run = async () => {
     const existing = await readDocument()
     const nextModels = models?.length ? models : (existing?.models ?? [])
-    const nextImageModels = imageModels?.length ? imageModels : (existing?.imageModels ?? [])
+    // 合并桶：传了的覆盖，没传的保留旧值；同时把旧 imageModels 迁到 mediaModels
+    const bucketOf = (capability: string): CachedMediaModel[] => {
+      const passed = provided[capability]
+      if (passed?.length) return passed
+      const existingBucket = existing?.mediaModels?.[capability]
+      if (existingBucket?.length) return existingBucket
+      if (capability === LEGACY_IMAGE_CAPABILITY && existing?.imageModels?.length) {
+        return existing.imageModels
+      }
+      return []
+    }
+    const keys = new Set([...Object.keys(existing?.mediaModels ?? {}), ...Object.keys(provided)])
+    if (existing?.imageModels?.length) keys.add(LEGACY_IMAGE_CAPABILITY)
+    const nextMediaModels: Record<string, CachedMediaModel[]> = {}
+    for (const key of keys) {
+      const bucket = bucketOf(key)
+      if (bucket.length > 0) nextMediaModels[key] = bucket
+    }
     const path = getModelCachePath()
     const doc: CacheDocument = {
       version: CACHE_VERSION,
       updatedAt: Date.now(),
       models: nextModels,
-      imageModels: nextImageModels
+      ...(Object.keys(nextMediaModels).length > 0 ? { mediaModels: nextMediaModels } : {})
     }
     await fs.mkdir(dirname(path), { recursive: true })
     const tmp = `${path}.tmp`

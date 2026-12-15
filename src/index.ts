@@ -34,15 +34,24 @@ import {
 import { buildRequestHeaders, buildAuthHeaders } from './headers.ts'
 import {
   fetchImageModels,
+  fetchVideoModels,
   generateImagesWith,
   toPiImageModels,
+  IMAGE_CAPABILITY,
+  VIDEO_CAPABILITY,
   MIORA_IMAGE_API,
-  type MioraImageModel
+  type MioraImageModel,
+  type MioraVideoModel
 } from './image-gen.ts'
 import { resolveIdentity, decodeJwtPayload } from './jwt.ts'
 import { createLogger } from './log.ts'
 import { LRUMap } from './lru.ts'
-import { readCachedModels, readCachedImageModels, writeCachedModels } from './model-cache.ts'
+import {
+  readCachedModels,
+  readCachedImageModels,
+  readCachedVideoModels,
+  writeCachedModels
+} from './model-cache.ts'
 import {
   fetchRemoteModels,
   remoteModelToPi,
@@ -174,17 +183,37 @@ export default async function codebuddyExtension(pi: ExtensionAPI) {
   }
   /** 生图模型（miora-media image.generate）：启动先用缓存作种子，后台再发现 */
   let imageModels: MioraImageModel[] = []
+  /**
+   * 生视频模型（miora-media video.generate）。
+   *
+   * 只做发现 + 缓存：pi 1.10.0 的模型类型只有 chat / image / classifier
+   * （KNOWN_MODEL_TYPES / codemode 的 MODEL_TYPES 都不含 video），
+   * 注册进去会被 refresh 过滤掉，也没有 generateVideos 入口。
+   * 先落盘备查；pi 支持 video 模型类型或后续做成工具时直接用。
+   */
+  let videoModels: MioraVideoModel[] = []
 
-  /** 发现生图模型并重新注册（失败静默：chat 模型不受影响，只少生图能力） */
-  async function discoverImageModels(token: string): Promise<void> {
+  /** 发现生图 / 生视频模型并重新注册（失败静默：chat 模型不受影响） */
+  async function discoverMediaModels(token: string): Promise<void> {
     try {
-      const list = await fetchImageModels(token, server)
-      if (list.length === 0) return
-      imageModels = list
-      register(registeredModels)
-      await writeCachedModels([], list)
+      // 两类共用同一份 /capabilities 响应，但各自独立 try（一个失败不影响另一个）
+      const [images, videos] = await Promise.all([
+        fetchImageModels(token, server).catch(() => []),
+        fetchVideoModels(token, server).catch(() => [])
+      ])
+      if (images.length > 0) {
+        imageModels = images
+        register(registeredModels)
+      }
+      if (videos.length > 0) videoModels = videos
+      if (images.length > 0 || videos.length > 0) {
+        await writeCachedModels([], {
+          ...(images.length > 0 ? { [IMAGE_CAPABILITY]: images } : {}),
+          ...(videos.length > 0 ? { [VIDEO_CAPABILITY]: videos } : {})
+        })
+      }
     } catch {
-      /* 生图是附加能力，失败不报错也不影响 chat */
+      /* 多模态是附加能力，失败不报错也不影响 chat */
     }
   }
 
@@ -195,8 +224,9 @@ export default async function codebuddyExtension(pi: ExtensionAPI) {
   // 刻意不打日志：命中缓存是常规路径，每次启动都打印会污染 TUI/print 输出
   const cachedModels = await readCachedModels()
   let registeredModels = cachedModels.length ? cachedModels : fallbackModels()
-  // 生图模型同样先用缓存作种子，避免启动到发现完成之间这段空窗（reload 后也会立刻有）
+  // 生图 / 生视频模型同样先用缓存作种子，避免启动到发现完成之间这段空窗（reload 后也会立刻有）
   imageModels = await readCachedImageModels()
+  videoModels = await readCachedVideoModels()
 
   /**
    * 发现模型并转为 Pi 模型配置。
@@ -364,8 +394,8 @@ export default async function codebuddyExtension(pi: ExtensionAPI) {
     const token = syncSnapshot.value?.access
     if (token) {
       void discoverAndReregister(token)
-      // 生图是附加能力：独立发现，失败不影响 chat（见 discoverImageModels）
-      void discoverImageModels(token)
+      // 多模态是附加能力：独立发现，失败不影响 chat（见 discoverMediaModels）
+      void discoverMediaModels(token)
     }
   })
   // 会话结束：ctx 在 reload/会话替换后失效，不能继续持有。
@@ -379,5 +409,21 @@ export default async function codebuddyExtension(pi: ExtensionAPI) {
   pi.on('session_before_compact', (_event, ctx) => {
     const sid = ctx.sessionManager.getSessionId()
     if (sid) conversationIds.delete(sid)
+  })
+
+  // --- /codebuddy-videos：列出已发现的生视频模型 ---
+  // pi 1.10.0 没有 video 模型类型（KNOWN_MODEL_TYPES / codemode 的 MODEL_TYPES
+  // 只有 chat / image / classifier），所以这些模型进不了 models。
+  // 先缓存并给一个查看入口；将来 pi 支持 video 或做成工具时直接用。
+  pi.registerCommand('codebuddy-videos', {
+    description: '列出 CodeBuddy 可用的生视频模型（已缓存）',
+    handler: async (_args, ctx) => {
+      if (videoModels.length === 0) {
+        ctx.ui.notify('暂无生视频模型（未发现成功或无此能力）', 'info')
+        return
+      }
+      const lines = videoModels.map((m) => `${m.model_id}${m.label ? ` (${m.label})` : ''}`)
+      ctx.ui.notify(`CodeBuddy 生视频模型：\n${lines.join('\n')}`, 'info')
+    }
   })
 }

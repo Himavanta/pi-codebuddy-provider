@@ -13,8 +13,13 @@ vi.mock('node:os', async (importOriginal) => {
   return { ...actual, homedir: () => tmpHome }
 })
 
-const { readCachedModels, readCachedImageModels, writeCachedModels, getModelCachePath } =
-  await import('../src/model-cache.ts')
+const {
+  readCachedModels,
+  readCachedImageModels,
+  readCachedVideoModels,
+  writeCachedModels,
+  getModelCachePath
+} = await import('../src/model-cache.ts')
 
 function model(id: string, extra: Partial<PiModelConfig> = {}): PiModelConfig {
   return {
@@ -128,34 +133,34 @@ describe('model-cache · 生图模型', () => {
 
   it('无缓存时返回空数组', async () => {
     await expect(readCachedImageModels()).resolves.toEqual([])
+    await expect(readCachedVideoModels()).resolves.toEqual([])
   })
 
   it('写入后可读回（model_id / label）', async () => {
-    await writeCachedModels(
-      [model('chat-1')],
-      [{ model_id: 'hy-image-3.5', label: 'Hy Image 3.5' }]
-    )
+    await writeCachedModels([model('chat-1')], {
+      'image.generate': [{ model_id: 'hy-image-3.5', label: 'Hy Image 3.5' }]
+    })
     const got = await readCachedImageModels()
     expect(got).toEqual([{ model_id: 'hy-image-3.5', label: 'Hy Image 3.5' }])
   })
 
   it('chat 与生图共存同一文件：各写一次不互相覆盖', async () => {
     await writeCachedModels([model('chat-1')])
-    await writeCachedModels([], [{ model_id: 'mm-1', label: 'MiniMax' }])
+    await writeCachedModels([], { 'image.generate': [{ model_id: 'mm-1', label: 'MiniMax' }] })
     // chat 还在（未被 [ ] 覆盖），生图也在
     expect((await readCachedModels()).map((m) => m.id)).toEqual(['chat-1'])
     expect((await readCachedImageModels()).map((m) => m.model_id)).toEqual(['mm-1'])
   })
 
   it('只写 chat 不会抹掉已有的生图缓存', async () => {
-    await writeCachedModels([model('chat-1')], [{ model_id: 'mm-1' }])
+    await writeCachedModels([model('chat-1')], { 'image.generate': [{ model_id: 'mm-1' }] })
     await writeCachedModels([model('chat-2')])
     expect(await readCachedImageModels()).toEqual([{ model_id: 'mm-1' }])
   })
 
   it('只写生图不会抹掉已有的 chat 缓存', async () => {
-    await writeCachedModels([model('chat-1')], [{ model_id: 'mm-1' }])
-    await writeCachedModels([], [{ model_id: 'mm-2' }])
+    await writeCachedModels([model('chat-1')], { 'image.generate': [{ model_id: 'mm-1' }] })
+    await writeCachedModels([], { 'image.generate': [{ model_id: 'mm-2' }] })
     expect((await readCachedModels()).map((m) => m.id)).toEqual(['chat-1'])
   })
 
@@ -199,7 +204,7 @@ describe('model-cache · 并发写（回归）', () => {
     // 不加串行队列时，先写的 image 会被后写的 chat 覆盖掉（实测到过）。
     await Promise.all([
       writeCachedModels([model('chat-1')]),
-      writeCachedModels([], [{ model_id: 'mm-1', label: 'MM' }])
+      writeCachedModels([], { 'image.generate': [{ model_id: 'mm-1', label: 'MM' }] })
     ])
     expect((await readCachedModels()).map((m) => m.id)).toEqual(['chat-1'])
     expect((await readCachedImageModels()).map((m) => m.model_id)).toEqual(['mm-1'])
@@ -208,13 +213,68 @@ describe('model-cache · 并发写（回归）', () => {
   it('连发多次仍不丢字段', async () => {
     await Promise.all([
       writeCachedModels([model('c1')]),
-      writeCachedModels([], [{ model_id: 'i1' }]),
+      writeCachedModels([], { 'image.generate': [{ model_id: 'i1' }] }),
       writeCachedModels([model('c2')]),
-      writeCachedModels([], [{ model_id: 'i2' }])
+      writeCachedModels([], { 'image.generate': [{ model_id: 'i2' }] })
     ])
     const models = await readCachedModels()
     const images = await readCachedImageModels()
     expect(models.length).toBeGreaterThan(0)
     expect(images.length).toBeGreaterThan(0)
+  })
+})
+
+describe('model-cache · 生视频模型（mediaModels 分桶）', () => {
+  const cachePath = getModelCachePath()
+  beforeEach(async () => {
+    await fs.rm(cachePath, { force: true })
+  })
+  afterEach(async () => {
+    await fs.rm(cachePath, { force: true })
+  })
+
+  it('video.generate 单独落入 mediaModels 桶', async () => {
+    await writeCachedModels([model('chat-1')], {
+      'video.generate': [{ model_id: 'kling-video-v4', label: 'Kling 4.0' }]
+    })
+    expect(await readCachedVideoModels()).toEqual([
+      { model_id: 'kling-video-v4', label: 'Kling 4.0' }
+    ])
+    // 生图不存在 → 仍为空
+    await expect(readCachedImageModels()).resolves.toEqual([])
+  })
+
+  it('生图与生视频共存且互不干扰', async () => {
+    await writeCachedModels([model('chat-1')], {
+      'image.generate': [{ model_id: 'hy-image-3.5' }],
+      'video.generate': [{ model_id: 'kling-video-v4' }]
+    })
+    expect((await readCachedImageModels()).map((m) => m.model_id)).toEqual(['hy-image-3.5'])
+    expect((await readCachedVideoModels()).map((m) => m.model_id)).toEqual(['kling-video-v4'])
+  })
+
+  it('只写 video 不会抹掉已有 image 桶', async () => {
+    await writeCachedModels([model('chat-1')], {
+      'image.generate': [{ model_id: 'hy-image-3.5' }]
+    })
+    await writeCachedModels([], { 'video.generate': [{ model_id: 'kling-video-v4' }] })
+    expect((await readCachedImageModels()).map((m) => m.model_id)).toEqual(['hy-image-3.5'])
+    expect((await readCachedVideoModels()).map((m) => m.model_id)).toEqual(['kling-video-v4'])
+  })
+
+  it('旧缓存只有 imageModels（无 mediaModels）→ 仍能读出生图', async () => {
+    await fs.mkdir(join(tmpHome, '.pi', 'agent'), { recursive: true })
+    await fs.writeFile(
+      cachePath,
+      JSON.stringify({
+        version: 1,
+        updatedAt: Date.now(),
+        models: [model('chat-1')],
+        imageModels: [{ model_id: 'hy-image-3.5' }]
+      }),
+      'utf8'
+    )
+    expect(await readCachedImageModels()).toEqual([{ model_id: 'hy-image-3.5' }])
+    await expect(readCachedVideoModels()).resolves.toEqual([])
   })
 })

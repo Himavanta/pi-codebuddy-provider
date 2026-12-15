@@ -10,7 +10,9 @@ import { describe, it, expect, vi } from 'vite-plus/test'
 
 import {
   IMAGE_CAPABILITY,
+  VIDEO_CAPABILITY,
   fetchImageModels,
+  fetchVideoModels,
   generateImagesWith,
   toPiImageModels
 } from '../src/image-gen.ts'
@@ -322,5 +324,41 @@ describe('toPiImageModels', () => {
       providerId: 'codebuddy'
     })
     expect(out[0].name).toBe('x-1')
+  })
+})
+
+describe('fetchVideoModels', () => {
+  it('取 video.generate 的模型清单（不混入 image）', async () => {
+    const fetchMock = vi.fn(async () =>
+      jsonResponse({
+        code: 0,
+        data: {
+          capabilities: [
+            { key: 'image.generate', models: [{ model_id: 'hy-image-3.5' }] },
+            {
+              key: 'video.generate',
+              models: [
+                { model_id: 'kling-video-v4', label: 'Kling 4.0' },
+                { model_id: 'minimax-h3', label: 'MiniMax H3' }
+              ]
+            }
+          ]
+        }
+      })
+    )
+    const list = await fetchVideoModels('tok', SERVER, undefined, fetchMock as any)
+    expect(list.map((m) => m.model_id)).toEqual(['kling-video-v4', 'minimax-h3'])
+    expect(list.some((m) => m.model_id.includes('image'))).toBe(false)
+  })
+
+  it('没有 video.generate 组 → 返回空数组', async () => {
+    const fetchMock = vi.fn(async () =>
+      jsonResponse({ code: 0, data: { capabilities: [{ key: 'image.generate', models: [] }] } })
+    )
+    expect(await fetchVideoModels('tok', SERVER, undefined, fetchMock as any)).toEqual([])
+  })
+
+  it('VIDEO_CAPABILITY 常量为 video.generate', () => {
+    expect(VIDEO_CAPABILITY).toBe('video.generate')
   })
 })

@@ -52,6 +52,8 @@ export function toPiImageModels(
 
 /** capability key：生图（与 /model:image-gen 用的是同一个） */
 export const IMAGE_CAPABILITY = 'image.generate'
+/** capability key：生视频（与 /model:video-gen 用的是同一个） */
+export const VIDEO_CAPABILITY = 'video.generate'
 /** miora 的 API 前缀（相对 server url） */
 export const MIORA_PREFIX = '/miora/v1'
 /** 轮询：最小/最大间隔与总超时（跟随客户端常量） */
@@ -60,21 +62,19 @@ const POLL_MAX_MS = 10_000
 const POLL_DEFAULT_MS = 2_000
 const WAIT_TIMEOUT_MS = 600_000
 
-/** capabilities 里的一个生图模型 */
-export interface MioraImageModel {
+/** capabilities 里的一个模型（生图 / 生视频共用：两者都只有 model_id 与 label） */
+export interface MioraMediaModel {
   model_id: string
   label?: string
   description?: string
   default?: boolean
-  capabilities?: {
-    allowedResolutions?: string[]
-    defaultResolution?: string
-    aspectRatios?: string[]
-    defaultAspectRatio?: string
-    supportedTools?: string[]
-    maxReferenceImages?: number
-  }
 }
+
+/** capabilities 里的一个生图模型 */
+export type MioraImageModel = MioraMediaModel
+
+/** capabilities 里的一个生视频模型（字段与生图同形，语义不同） */
+export type MioraVideoModel = MioraMediaModel
 
 /** /capabilities 响应 */
 interface CapabilitiesResponse {
@@ -145,13 +145,14 @@ async function mioraCall<T>(
   return (body?.data ?? body) as T
 }
 
-/** 取 image.generate 的模型清单（当前账号可用） */
-export async function fetchImageModels(
+/** 按 capability key 取模型清单（当前账号可用）；缺该组或空 → [] */
+export async function fetchMediaModels(
   accessToken: string,
   server: ServerInfo,
+  capability: string,
   signal?: AbortSignal,
   fetchFn?: FetchLike
-): Promise<MioraImageModel[]> {
+): Promise<MioraMediaModel[]> {
   const data = await mioraCall<CapabilitiesResponse['data']>(
     accessToken,
     server,
@@ -161,10 +162,30 @@ export async function fetchImageModels(
     undefined,
     fetchFn
   )
-  const group = (data?.capabilities ?? []).find((c) => c.key === IMAGE_CAPABILITY)
+  const group = (data?.capabilities ?? []).find((c) => c.key === capability)
   return (group?.models ?? []).filter(
     (m) => typeof m.model_id === 'string' && m.model_id.length > 0
   )
+}
+
+/** 取 image.generate 的模型清单（当前账号可用） */
+export function fetchImageModels(
+  accessToken: string,
+  server: ServerInfo,
+  signal?: AbortSignal,
+  fetchFn?: FetchLike
+): Promise<MioraImageModel[]> {
+  return fetchMediaModels(accessToken, server, IMAGE_CAPABILITY, signal, fetchFn)
+}
+
+/** 取 video.generate 的模型清单（当前账号可用） */
+export function fetchVideoModels(
+  accessToken: string,
+  server: ServerInfo,
+  signal?: AbortSignal,
+  fetchFn?: FetchLike
+): Promise<MioraVideoModel[]> {
+  return fetchMediaModels(accessToken, server, VIDEO_CAPABILITY, signal, fetchFn)
 }
 
 const sleep = (ms: number, signal?: AbortSignal) =>
