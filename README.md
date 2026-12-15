@@ -66,11 +66,28 @@ for (const b of r.output) if (b.type === 'image') image(b)
 `aspectRatio` 传比例（`1:1` / `16:9` …），`size` 传档名（`1K` / `1.5K` / `2K` / `4K`），
 具体可用值随模型而异。生图是异步任务，一次约 10 秒多。
 
+**图生图 / 参考图**：在 `input` 里加 `image` 块即可（会自动上传拿 `file_key`
+并放进 `references`）：
+
+```js
+const r = await models.generateImages(
+  list[0],
+  {
+    input: [
+      { type: 'text', text: '把这张图改成蓝色圆形' },
+      { type: 'image', data: pngBase64, mimeType: 'image/png' }
+    ]
+  },
+  { aspectRatio: '1:1', size: '1K' }
+)
+```
+
 `n`（要几张）会被透传给上游，但**实测 `hy-image-3.5` 传 `n: 2` 仍只回 1 张**，
 不要依赖它成多张（返回几张就显示几张）。目前只能多次调用。
 
 **不支持视频生成**：Pi 的模型类型只有 `chat` / `image` / `classifier`，没有承载视频的
-类型（CodeBuddy 侧的 `video.generate` 有 7 个模型，但只能做成工具，本扩展未做）。
+类型。视频模型已获取并缓存（7 个），可用 `/codebuddy-videos` 查看；将来 Pi 支持
+video 模型类型时可直接接。
 
 ### 指定任意模型
 
