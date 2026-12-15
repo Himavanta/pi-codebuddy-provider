@@ -106,9 +106,15 @@ const r2 = await models.generateImages(
 `n`（要几张）会被透传给上游，但**实测 `hy-image-3.5` 传 `n: 2` 仍只回 1 张**，
 不要依赖它成多张（返回几张就显示几张）。目前只能多次调用。
 
-**不支持视频生成**：Pi 的模型类型只有 `chat` / `image` / `classifier`，没有承载视频的
-类型。视频模型已获取并缓存（7 个），可用 `/codebuddy-videos` 查看；将来 Pi 支持
-video 模型类型时可直接接。
+**视频生成**：Pi 没有 `video` 模型类型，本扩展以 `video_generate` 工具提供
+（**不依赖任何第三方插件**）。模型直接对话即可调用：
+
+> 用 video_generate 生成一段 4 秒的红球弹跳视频，480P
+
+参数：`prompt`（必填）/ `model`（缺省用默认）/ `seconds` / `resolution` /
+`aspectRatio` / `outputDir`（缺省 `generated-videos/`）。生成是异步任务
+（约 1~3 分钟），产物保存为本地 mp4 并返回路径。仅支持文生视频；首尾帧与
+参考图/视频/音频模式未实现。可用 `/codebuddy-videos` 查看 7 个已缓存的模型。
 
 ### 指定任意模型
 
