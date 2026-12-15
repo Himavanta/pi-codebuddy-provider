@@ -44,6 +44,31 @@ pi install git:github.com/Himavanta/pi-codebuddy-provider
 这个清单不一定等于 CodeBuddy 的完整模型列表：部分模型（如 `glm-5v-turbo`、
 `kimi-k2.6`）接口不返回，因此不会出现在 Pi 的模型选择里。
 
+### 生图
+
+另从 `GET /miora/v1/capabilities` 取 `image.generate` 的模型（实测 4 个：
+`hy-image-3.5`、`minimax-image-h3`、`minimax-image-h3-highspeed`、`kling-image-v4`），
+以 `type: "image"` 注册给 Pi。它们**不出现在 `/model`**（Pi 的设计，image 模型
+只能经 codemode 或扩展调用），在 codemode 里：
+
+```js
+const list = await models.getAvailableOfType('image', 'codebuddy')
+const r = await models.generateImages(
+  list[0],
+  {
+    input: [{ type: 'text', text: '一只橘猫坐在窗台上，水彩风格' }]
+  },
+  { aspectRatio: '1:1', size: '1K' }
+)
+for (const b of r.output) if (b.type === 'image') image(b)
+```
+
+`aspectRatio` 传比例（`1:1` / `16:9` …），`size` 传档名（`1K` / `1.5K` / `2K` / `4K`），
+具体可用值随模型而异。生图是异步任务，一次约 10 秒多。
+
+**不支持视频生成**：Pi 的模型类型只有 `chat` / `image` / `classifier`，没有承载视频的
+类型（CodeBuddy 侧的 `video.generate` 有 7 个模型，但只能做成工具，本扩展未做）。
+
 ### 指定任意模型
 
 设置 `CODEBUDDY_MODEL` 可强制用指定模型，即使它不在模型列表里：
@@ -61,6 +86,7 @@ CODEBUDDY_MODEL=glm-5v-turbo pi
 **模型与能力**
 
 - 模型清单缓存到 `~/.pi/agent/codebuddy-models-cache.json`，作为下次启动的种子。
+- 生图模型从 `miora-media` 服务单独发现（与 chat 模型独立，失败不报错也不影响 chat）。
 - 推理能力与图片输入优先采信上游的 `supportsReasoning` / `supportsImages`，
   字段缺失时才回退到模型 ID 猜测。
 - 思考档位由上游声明生成：有 `supportedEfforts` 词表时按词表，只有 `effort`
@@ -87,6 +113,8 @@ CODEBUDDY_MODEL=glm-5v-turbo pi
 - token 过期会自动刷新；仅当刷新失败时才需要重新 `/login codebuddy`，此时日志会提示。
 - 模型缓存不会自愈：只作为启动种子，需要一次成功的网络发现才会更新。
 - 模型列表不含 CodeBuddy 的全部可用模型。
+- 生图模型随账号档位不同而有差异；图生图（参考图）尚未实现。
+- 不支持视频生成（Pi 无对应模型类型）。
 - 429 与瞬时 400 的处理是尽力而为，不覆盖上游所有错误形态。
 
 ## 开发
