@@ -82,6 +82,27 @@ const r = await models.generateImages(
 )
 ```
 
+也可以**引用上次生成的结果**（免重新上传）：上次的 task_id 在 `r.responseId`，
+在 image 块上带 `artifact` 字段即可：
+
+```js
+const r2 = await models.generateImages(
+  list[0],
+  {
+    input: [
+      { type: 'text', text: '把这张改成橙色' },
+      {
+        type: 'image',
+        data: '',
+        mimeType: 'image/png',
+        artifact: { task_id: r.responseId, index: 0 }
+      }
+    ]
+  },
+  { aspectRatio: '1:1', size: '1K' }
+)
+```
+
 `n`（要几张）会被透传给上游，但**实测 `hy-image-3.5` 传 `n: 2` 仍只回 1 张**，
 不要依赖它成多张（返回几张就显示几张）。目前只能多次调用。
 
@@ -133,7 +154,7 @@ CODEBUDDY_MODEL=glm-5v-turbo pi
 - token 过期会自动刷新；仅当刷新失败时才需要重新 `/login codebuddy`，此时日志会提示。
 - 模型缓存不会自愈：只作为启动种子，需要一次成功的网络发现才会更新。
 - 模型列表不含 CodeBuddy 的全部可用模型。
-- 生图模型随账号档位不同而有差异；图生图（参考图）尚未实现。
+- 生图模型随账号档位不同而有差异。
 - 不支持视频生成（Pi 无对应模型类型）。
 - 429 与瞬时 400 的处理是尽力而为，不覆盖上游所有错误形态。
 
