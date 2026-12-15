@@ -22,6 +22,34 @@ import type {
 
 import type { ServerInfo } from './config.ts'
 
+/** pi 里给 image 模型用的自定义 api key（provider 的 images 表按它索引） */
+export const MIORA_IMAGE_API = 'miora-media'
+
+/**
+ * miora 模型 → pi 的 image 模型配置。
+ *
+ * 注意：**这些模型必须同时出现在 registerProvider 的 models 与 refreshModels 的返回里**。
+ * pi 的 provider-composer 把 refreshModels 的返回值当成完整 models 列表
+ * （currentExtension 会用 refreshedExtensionModels 替掉 extension.models），
+ * 只在注册时给而不在 refreshModels 里给，会被冲掉。
+ */
+export function toPiImageModels(
+  list: MioraImageModel[],
+  deps: { serverUrl: string; providerId: string }
+) {
+  return list.map((m) => ({
+    type: 'image' as const,
+    id: m.model_id,
+    name: m.label || m.model_id,
+    api: MIORA_IMAGE_API,
+    provider: deps.providerId,
+    baseUrl: `${deps.serverUrl}${MIORA_PREFIX}`,
+    input: ['text'] as ('text' | 'image')[],
+    output: ['image'] as ('text' | 'image')[],
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }
+  }))
+}
+
 /** capability key：生图（与 /model:image-gen 用的是同一个） */
 export const IMAGE_CAPABILITY = 'image.generate'
 /** miora 的 API 前缀（相对 server url） */

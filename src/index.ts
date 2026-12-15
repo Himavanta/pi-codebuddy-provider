@@ -35,7 +35,8 @@ import { buildRequestHeaders, buildAuthHeaders } from './headers.ts'
 import {
   fetchImageModels,
   generateImagesWith,
-  MIORA_PREFIX,
+  toPiImageModels,
+  MIORA_IMAGE_API,
   type MioraImageModel
 } from './image-gen.ts'
 import { resolveIdentity, decodeJwtPayload } from './jwt.ts'
@@ -52,9 +53,6 @@ import {
   type RemoteModel
 } from './models.ts'
 import { createCodebuddyStreamSimple } from './stream.ts'
-
-/** pi 的 image 模型用这个自定义 api 名（用于 provider 的 images 表索引） */
-const MIORA_IMAGE_API = 'miora-media'
 
 export default async function codebuddyExtension(pi: ExtensionAPI) {
   const cfg = getConfig()
@@ -177,21 +175,6 @@ export default async function codebuddyExtension(pi: ExtensionAPI) {
   /** 生图模型（miora-media image.generate）：异步发现，未到位时为空数组 */
   let imageModels: MioraImageModel[] = []
 
-  /** miora 模型 → pi 的 image 模型配置（不进 /model，只给 codemode 用） */
-  function toPiImageModels(list: MioraImageModel[]) {
-    return list.map((m) => ({
-      type: 'image' as const,
-      id: m.model_id,
-      name: m.label || m.model_id,
-      api: MIORA_IMAGE_API,
-      provider: PROVIDER_ID,
-      baseUrl: `${server.url}${MIORA_PREFIX}`,
-      input: ['text'] as ('text' | 'image')[],
-      output: ['image'] as ('text' | 'image')[],
-      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }
-    }))
-  }
-
   /** 发现生图模型并重新注册（失败静默：chat 模型不受影响，只少生图能力） */
   async function discoverImageModels(token: string): Promise<void> {
     try {
@@ -270,7 +253,10 @@ export default async function codebuddyExtension(pi: ExtensionAPI) {
       apiKey: cfg.apiKey || 'not-used',
       // 生图模型与 chat 模型共用一个 provider，靠 type 区分。
       // pi 的 image 模型不出现在 /model，只能在 codemode 里经 models.generateImages 调。
-      models: [...models, ...toPiImageModels(imageModels)],
+      models: [
+        ...models,
+        ...toPiImageModels(imageModels, { serverUrl: server.url, providerId: PROVIDER_ID })
+      ],
       streamSimple,
       images: {
         [MIORA_IMAGE_API]: {
@@ -322,6 +308,14 @@ export default async function codebuddyExtension(pi: ExtensionAPI) {
       refreshModels: async (context: RefreshModelsContext) => {
         // Pi 允许网络时按凭据发现；登录后的 credential-change 刷新 allowNetwork=false，走 fallback
         // 注：此处不调用 register()。返回值会由 Pi 用于更新模型表，重复注册反而多余。
+        //
+        // 必须把 image 模型也拼进去：pi 的 provider-composer 会把这个返回值当作**完整**的
+        // models 列表（refreshedExtensionModels 直接替掉 extension.models，见
+        // provider-composer.js 的 currentExtension），只返回 chat 会把生图模型冲掉。
+        const withImages = () => [
+          ...registeredModels,
+          ...toPiImageModels(imageModels, { serverUrl: server.url, providerId: PROVIDER_ID })
+        ]
         const cred = context.credential?.type === 'oauth' ? context.credential : undefined
         if (cred?.access && context.allowNetwork) {
           try {
@@ -329,13 +323,13 @@ export default async function codebuddyExtension(pi: ExtensionAPI) {
             if (models) {
               registeredModels = models
               await writeCachedModels(models)
-              return models
+              return withImages()
             }
           } catch (e) {
             logDiscoveryFailure(e)
           }
         }
-        return registeredModels
+        return withImages()
       }
     })
   }

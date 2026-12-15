@@ -8,7 +8,12 @@
 
 import { describe, it, expect, vi } from 'vite-plus/test'
 
-import { IMAGE_CAPABILITY, fetchImageModels, generateImagesWith } from '../src/image-gen.ts'
+import {
+  IMAGE_CAPABILITY,
+  fetchImageModels,
+  generateImagesWith,
+  toPiImageModels
+} from '../src/image-gen.ts'
 
 const SERVER = { url: 'https://cb.test', domain: 'www.codebuddy.cn' }
 
@@ -281,5 +286,41 @@ describe('generateImagesWith · n 多张', () => {
       fetchMock as any
     )
     expect(r.output).toHaveLength(2)
+  })
+})
+
+/**
+ * 回归：refreshModels 的返回值必须带上 image 模型。
+ *
+ * pi 的 provider-composer 把 refreshModels 的返回值当成**完整** models 列表
+ * （provider-composer.js 的 currentExtension 用 refreshedExtensionModels 替掉
+ * extension.models）。若 refreshModels 只返回 chat 模型，注册时给的 image 模型
+ * 会被冲掉 —— 表现为 getModelsOfType('image') 恒为空。
+ */
+describe('toPiImageModels', () => {
+  it('生成 type:image 的 pi 模型，api 用 miora-media', () => {
+    const out = toPiImageModels([{ model_id: 'hy-image-3.5', label: 'Hy Image 3.5' }], {
+      serverUrl: 'https://cb.test',
+      providerId: 'codebuddy'
+    })
+    expect(out).toHaveLength(1)
+    expect(out[0]).toMatchObject({
+      type: 'image',
+      id: 'hy-image-3.5',
+      name: 'Hy Image 3.5',
+      api: 'miora-media',
+      provider: 'codebuddy',
+      baseUrl: 'https://cb.test/miora/v1',
+      input: ['text'],
+      output: ['image']
+    })
+  })
+
+  it('label 缺失时用 model_id 当 name', () => {
+    const out = toPiImageModels([{ model_id: 'x-1' }], {
+      serverUrl: 'https://cb.test',
+      providerId: 'codebuddy'
+    })
+    expect(out[0].name).toBe('x-1')
   })
 })
