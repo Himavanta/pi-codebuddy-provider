@@ -66,6 +66,9 @@ for (const b of r.output) if (b.type === 'image') image(b)
 `aspectRatio` 传比例（`1:1` / `16:9` …），`size` 传档名（`1K` / `1.5K` / `2K` / `4K`），
 具体可用值随模型而异。生图是异步任务，一次约 10 秒多。
 
+`n`（要几张）会被透传给上游，但**实测 `hy-image-3.5` 传 `n: 2` 仍只回 1 张**，
+不要依赖它成多张（返回几张就显示几张）。目前只能多次调用。
+
 **不支持视频生成**：Pi 的模型类型只有 `chat` / `image` / `classifier`，没有承载视频的
 类型（CodeBuddy 侧的 `video.generate` 有 7 个模型，但只能做成工具，本扩展未做）。
 

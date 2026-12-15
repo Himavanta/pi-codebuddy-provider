@@ -193,3 +193,93 @@ describe('generateImagesWith', () => {
     expect(r.stopReason).toBe('aborted')
   })
 })
+
+describe('generateImagesWith · n 多张', () => {
+  /** 统一的 fetch mock：提交返回 artifacts（数量可控），产物按 index 区分 */
+  function mockWith(
+    artifacts: Array<{ kind: string; url?: string; mime_type?: string; expired?: boolean }>
+  ) {
+    const calls: Array<{ url: string; body?: any }> = []
+    const fetchMock = vi.fn(async (url: string, init?: any) => {
+      calls.push({ url, body: init?.body ? JSON.parse(init.body) : undefined })
+      if (url.endsWith('/miora/v1/tasks')) {
+        return jsonResponse({
+          code: 0,
+          data: { task_id: 'mmt_n', status: 'succeeded', artifacts }
+        })
+      }
+      if (url.endsWith('/jobs')) return jsonResponse({ code: 0, data: { tasks: [] } })
+      return new Response(Buffer.from([7]), {
+        status: 200,
+        headers: { 'content-type': 'image/png' }
+      })
+    })
+    return { calls, fetchMock }
+  }
+
+  const two = [
+    { kind: 'image', url: 'https://cdn.test/a.png', mime_type: 'image/png', expired: false },
+    { kind: 'image', url: 'https://cdn.test/b.png', mime_type: 'image/png', expired: false }
+  ]
+
+  it('n=2 → 提交体带 n，两个产物都变成 ImageContent', async () => {
+    const { calls, fetchMock } = mockWith(two)
+    const r = await generateImagesWith(
+      { accessToken: 'tok', server: SERVER, modelId: 'hy-image-3.5' },
+      { input: [{ type: 'text', text: '两只猫' }] },
+      { n: 2 } as any,
+      undefined,
+      fetchMock as any
+    )
+    expect(r.stopReason).toBe('stop')
+    expect(r.output).toHaveLength(2)
+    expect(r.output.every((b: any) => b.type === 'image')).toBe(true)
+    const submit = calls.find((c) => c.url.endsWith('/miora/v1/tasks'))
+    expect(submit?.body.params.n).toBe(2)
+  })
+
+  it('不给 n → 提交体不带 n', async () => {
+    const { calls, fetchMock } = mockWith([two[0]])
+    await generateImagesWith(
+      { accessToken: 'tok', server: SERVER, modelId: 'hy-image-3.5' },
+      { input: [{ type: 'text', text: '一只猫' }] },
+      undefined,
+      undefined,
+      fetchMock as any
+    )
+    const submit = calls.find((c) => c.url.endsWith('/miora/v1/tasks'))
+    expect('n' in (submit?.body.params ?? {})).toBe(false)
+  })
+
+  it.each([0, -1, 1.5, NaN, '2'])('n 非法值 %s 被忽略（不传 n，不抛错）', async (bad) => {
+    const { calls, fetchMock } = mockWith([two[0]])
+    const r = await generateImagesWith(
+      { accessToken: 'tok', server: SERVER, modelId: 'hy-image-3.5' },
+      { input: [{ type: 'text', text: 'x' }] },
+      { n: bad } as any,
+      undefined,
+      fetchMock as any
+    )
+    expect(r.stopReason).toBe('stop')
+    const submit = calls.find((c) => c.url.endsWith('/miora/v1/tasks'))
+    expect('n' in (submit?.body.params ?? {})).toBe(false)
+  })
+
+  it('多个 artifact 中非 image / 已过期 / 无 url 的被跳过', async () => {
+    const { fetchMock } = mockWith([
+      two[0],
+      { kind: 'video', url: 'https://cdn.test/x.mp4', mime_type: 'video/mp4', expired: false },
+      { kind: 'image', url: 'https://cdn.test/old.png', mime_type: 'image/png', expired: true },
+      { kind: 'image', mime_type: 'image/png', expired: false },
+      two[1]
+    ])
+    const r = await generateImagesWith(
+      { accessToken: 'tok', server: SERVER, modelId: 'hy-image-3.5' },
+      { input: [{ type: 'text', text: 'x' }] },
+      { n: 5 } as any,
+      undefined,
+      fetchMock as any
+    )
+    expect(r.output).toHaveLength(2)
+  })
+})

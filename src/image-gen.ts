@@ -204,6 +204,9 @@ function buildImageParams(context: ImagesContext, options?: ImagesOptions) {
   const opt = options as Record<string, unknown> | undefined
   if (typeof opt?.aspectRatio === 'string' && opt.aspectRatio) params.aspect_ratio = opt.aspectRatio
   if (typeof opt?.size === 'string' && opt.size) params.resolution = opt.size
+  // n：上游 params_schema 里是 integer，minimum 1。只在给了合法正整数时传，
+  // 不限就不传（让上游用默认）。
+  if (typeof opt?.n === 'number' && Number.isInteger(opt.n) && opt.n >= 1) params.n = opt.n
   return params
 }
 
