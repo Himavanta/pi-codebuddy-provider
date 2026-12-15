@@ -17,6 +17,7 @@ import type {
 } from '@earendil-works/pi-ai'
 import type { ExtensionAPI } from '@earendil-works/pi-coding-agent'
 import { CONFIG_DIR_NAME } from '@earendil-works/pi-coding-agent'
+import { Type } from 'typebox'
 
 import { createAuthFetch } from './auth-fetch.ts'
 import { requestAuthState, pollForToken, refreshAccessToken, type TokenPair } from './auth-flow.ts'
@@ -62,6 +63,7 @@ import {
   type RemoteModel
 } from './models.ts'
 import { createCodebuddyStreamSimple } from './stream.ts'
+import { generateVideoWith } from './video-gen.ts'
 
 export default async function codebuddyExtension(pi: ExtensionAPI) {
   const cfg = getConfig()
@@ -424,6 +426,74 @@ export default async function codebuddyExtension(pi: ExtensionAPI) {
       }
       const lines = videoModels.map((m) => `${m.model_id}${m.label ? ` (${m.label})` : ''}`)
       ctx.ui.notify(`CodeBuddy 生视频模型：\n${lines.join('\n')}`, 'info')
+    }
+  })
+
+  // --- video_generate：用 miora-media 生成视频（text 模式）---
+  // pi 1.10.0 无 video 模型类型，视频生成以工具暴露；不依赖 pi-video-gen 等第三方插件。
+  pi.registerTool({
+    name: 'video_generate',
+    label: 'Video Generate',
+    description:
+      '用 CodeBuddy 生成一段视频（文生视频）。异步任务，通常 1~3 分钟；' +
+      '生成后保存为 mp4 并返回本地文件路径。',
+    promptSnippet: 'generate a video clip with CodeBuddy',
+    parameters: Type.Object({
+      prompt: Type.String({ description: '视频内容的英文描述，越具体越好' }),
+      model: Type.Optional(Type.String({ description: '视频模型 id；缺省用默认模型' })),
+      seconds: Type.Optional(
+        Type.Integer({ minimum: 2, maximum: 45, description: '时长（秒）；各模型支持范围不同' })
+      ),
+      resolution: Type.Optional(Type.String({ description: '清晰度，如 480P / 720P / 1080P' })),
+      aspectRatio: Type.Optional(Type.String({ description: '画面比例，如 16:9 / 9:16 / 1:1' })),
+      outputDir: Type.Optional(Type.String({ description: '产物保存目录；缺省 generated-videos/' }))
+    }),
+    execute: async (toolCallId, params, signal, onUpdate, ctx) => {
+      void toolCallId
+      const token = syncSnapshot.value?.access ?? ''
+      const model = params.model ?? videoModels[0]?.model_id
+      const first = (task: { status?: string; progress?: number }) => {
+        onUpdate?.({
+          content: [
+            { type: 'text', text: `视频任务进行中：${task.status ?? ''} ${task.progress ?? 0}%` }
+          ],
+          details: undefined
+        })
+      }
+      const r = await generateVideoWith(
+        { accessToken: token, server },
+        {
+          prompt: params.prompt,
+          ...(model ? { model } : {}),
+          ...(typeof params.seconds === 'number' ? { seconds: params.seconds } : {}),
+          ...(params.resolution ? { resolution: params.resolution } : {}),
+          ...(params.aspectRatio ? { aspectRatio: params.aspectRatio } : {}),
+          ...(params.outputDir
+            ? { outputDir: params.outputDir }
+            : { outputDir: join(ctx.cwd, 'generated-videos') })
+        },
+        signal,
+        undefined,
+        first
+      )
+      if (!r.ok) {
+        return {
+          content: [{ type: 'text', text: `视频生成失败：${r.error}` }],
+          details: undefined,
+          isError: true
+        }
+      }
+      return {
+        content: [
+          {
+            type: 'text',
+            text:
+              `视频已生成：${r.result.path}` +
+              (typeof r.result.credit === 'number' ? `（消耗 ${r.result.credit} 积分）` : '')
+          }
+        ],
+        details: undefined
+      }
     }
   })
 }

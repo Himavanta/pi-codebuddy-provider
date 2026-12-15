@@ -91,12 +91,13 @@ interface CapabilitiesResponse {
 }
 
 /** /tasks 响应里的任务 */
-interface MioraTask {
+export interface MioraTask {
   task_id?: string
   status?: string
   stage?: string
   progress?: number
   next_poll_after_ms?: number
+  model?: string
   artifacts?: Array<{
     kind?: string
     url?: string
@@ -104,6 +105,7 @@ interface MioraTask {
     expired?: boolean
     expires_at?: number
   }>
+  billing?: { actual_credit?: number; estimated_credit?: string }
   error?: { message?: string; code?: string }
 }
 
@@ -117,9 +119,9 @@ function mioraHeaders(accessToken: string): Record<string, string> {
 }
 
 /** 发一个 miora 请求并解出 data；非 2xx 或 code≠0 一律抛错（调用方转成 error 结果） */
-type FetchLike = (url: string, init?: RequestInit) => Promise<Response>
+export type FetchLike = (url: string, init?: RequestInit) => Promise<Response>
 
-async function mioraCall<T>(
+export async function mioraCall<T>(
   accessToken: string,
   server: ServerInfo,
   path: string,
@@ -190,7 +192,7 @@ export function fetchVideoModels(
   return fetchMediaModels(accessToken, server, VIDEO_CAPABILITY, signal, fetchFn)
 }
 
-const sleep = (ms: number, signal?: AbortSignal) =>
+export const sleep = (ms: number, signal?: AbortSignal) =>
   new Promise<void>((resolve, reject) => {
     if (signal?.aborted) {
       reject(new Error('aborted'))
@@ -207,7 +209,7 @@ const sleep = (ms: number, signal?: AbortSignal) =>
     )
   })
 
-const TERMINAL = new Set(['succeeded', 'failed', 'cancelled'])
+export const TERMINAL = new Set(['succeeded', 'failed', 'cancelled'])
 
 /** 轮询任务直到终态（succeeded / failed / cancelled）或超时 */
 async function waitForTask(
@@ -295,7 +297,7 @@ async function buildImageParams(
 }
 
 /** img2img / 参考图：先上传得到 file_key，再作为 references 提交。 */
-interface UploadResponse {
+export interface UploadResponse {
   media_id?: string
   file_key?: string
   reused?: boolean
