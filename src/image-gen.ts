@@ -1,0 +1,285 @@
+// 生图：miora-media 服务（codebuddy 的 ImageGen 后端）
+//
+// 端点：GET {server}/miora/v1/capabilities → 拿到 image.generate 的模型清单
+//       POST {server}/miora/v1/tasks        → 提交任务（异步，succeeded 时带 artifacts）
+//       POST {server}/miora/v1/uploads      → 上传参考图
+//       POST {server}/miora/v1/tasks/batch-get → 轮询
+//
+// pi 的 image 模型不出现在 /model，只能在 codemode（models.generateImages）或
+// 扩展内调用。本地 pi-ai 1.10.0 的 ImagesOptions 只声明 metadata，但
+// Models.generateImages 会原样透传 options（applyAuth: requestOptions = {...providerOptions,...}），
+// 故 aspectRatio / size 这类键能到达这里；按文档约定读取，缺失则用模型默认。
+//
+// 类型名以本地 pi-ai/types.d.ts 为准：接口是 AssistantImages / ImageContent /
+// TextContent（文档里的 ImagesResult / ImageBlock / TextBlock 在 1.10.0 里不存在）。
+import type {
+  AssistantImages,
+  ImageContent,
+  ImagesContext,
+  ImagesOptions,
+  TextContent
+} from '@earendil-works/pi-ai'
+
+import type { ServerInfo } from './config.ts'
+
+/** capability key：生图（与 /model:image-gen 用的是同一个） */
+export const IMAGE_CAPABILITY = 'image.generate'
+/** miora 的 API 前缀（相对 server url） */
+export const MIORA_PREFIX = '/miora/v1'
+/** 轮询：最小/最大间隔与总超时（跟随客户端常量） */
+const POLL_MIN_MS = 500
+const POLL_MAX_MS = 10_000
+const POLL_DEFAULT_MS = 2_000
+const WAIT_TIMEOUT_MS = 600_000
+
+/** capabilities 里的一个生图模型 */
+export interface MioraImageModel {
+  model_id: string
+  label?: string
+  description?: string
+  default?: boolean
+  capabilities?: {
+    allowedResolutions?: string[]
+    defaultResolution?: string
+    aspectRatios?: string[]
+    defaultAspectRatio?: string
+    supportedTools?: string[]
+    maxReferenceImages?: number
+  }
+}
+
+/** /capabilities 响应 */
+interface CapabilitiesResponse {
+  code?: number
+  msg?: string
+  data?: {
+    capabilities?: Array<{
+      key?: string
+      models?: MioraImageModel[]
+    }>
+  }
+}
+
+/** /tasks 响应里的任务 */
+interface MioraTask {
+  task_id?: string
+  status?: string
+  stage?: string
+  progress?: number
+  next_poll_after_ms?: number
+  artifacts?: Array<{
+    kind?: string
+    url?: string
+    mime_type?: string
+    expired?: boolean
+    expires_at?: number
+  }>
+  error?: { message?: string; code?: string }
+}
+
+/** miora 服务的请求头（Bearer 同 oauth access token；UA 用当前 CLI 版本） */
+function mioraHeaders(accessToken: string): Record<string, string> {
+  return {
+    Authorization: `Bearer ${accessToken}`,
+    'Content-Type': 'application/json',
+    Accept: 'application/json'
+  }
+}
+
+/** 发一个 miora 请求并解出 data；非 2xx 或 code≠0 一律抛错（调用方转成 error 结果） */
+type FetchLike = (url: string, init?: RequestInit) => Promise<Response>
+
+async function mioraCall<T>(
+  accessToken: string,
+  server: ServerInfo,
+  path: string,
+  init: { method: string; body?: unknown },
+  signal?: AbortSignal,
+  extraHeaders?: Record<string, string>,
+  fetchFn: FetchLike = fetch as unknown as FetchLike
+): Promise<T> {
+  const res = await fetchFn(`${server.url}${MIORA_PREFIX}${path}`, {
+    method: init.method,
+    headers: { ...mioraHeaders(accessToken), ...extraHeaders },
+    body: init.body === undefined ? undefined : JSON.stringify(init.body),
+    signal
+  })
+  const text = await res.text()
+  let body: any
+  try {
+    body = JSON.parse(text)
+  } catch {
+    throw new Error(`miora ${path} 返回非 JSON（HTTP ${res.status}）：${text.slice(0, 200)}`)
+  }
+  if (!res.ok || (body?.code !== undefined && body.code !== 0)) {
+    throw new Error(body?.msg || body?.error_msg || `miora ${path} 失败（HTTP ${res.status}）`)
+  }
+  return (body?.data ?? body) as T
+}
+
+/** 取 image.generate 的模型清单（当前账号可用） */
+export async function fetchImageModels(
+  accessToken: string,
+  server: ServerInfo,
+  signal?: AbortSignal,
+  fetchFn?: FetchLike
+): Promise<MioraImageModel[]> {
+  const data = await mioraCall<CapabilitiesResponse['data']>(
+    accessToken,
+    server,
+    '/capabilities',
+    { method: 'GET' },
+    signal,
+    undefined,
+    fetchFn
+  )
+  const group = (data?.capabilities ?? []).find((c) => c.key === IMAGE_CAPABILITY)
+  return (group?.models ?? []).filter(
+    (m) => typeof m.model_id === 'string' && m.model_id.length > 0
+  )
+}
+
+const sleep = (ms: number, signal?: AbortSignal) =>
+  new Promise<void>((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new Error('aborted'))
+      return
+    }
+    const t = setTimeout(resolve, ms)
+    signal?.addEventListener(
+      'abort',
+      () => {
+        clearTimeout(t)
+        reject(new Error('aborted'))
+      },
+      { once: true }
+    )
+  })
+
+const TERMINAL = new Set(['succeeded', 'failed', 'cancelled'])
+
+/** 轮询任务直到终态（succeeded / failed / cancelled）或超时 */
+async function waitForTask(
+  accessToken: string,
+  server: ServerInfo,
+  task: MioraTask,
+  signal?: AbortSignal,
+  fetchFn?: FetchLike
+): Promise<MioraTask> {
+  const deadline = Date.now() + WAIT_TIMEOUT_MS
+  let cur = task
+  while (!TERMINAL.has(cur.status ?? '')) {
+    if (Date.now() > deadline) throw new Error('生图任务超时（600s）')
+    const delay = Math.min(
+      POLL_MAX_MS,
+      Math.max(POLL_MIN_MS, cur.next_poll_after_ms ?? POLL_DEFAULT_MS)
+    )
+    await sleep(delay, signal)
+    const ids = [cur.task_id].filter(Boolean) as string[]
+    const got = await mioraCall<MioraTask[] | MioraTask>(
+      accessToken,
+      server,
+      '/tasks/batch-get',
+      { method: 'POST', body: { task_ids: ids } },
+      signal,
+      undefined,
+      fetchFn
+    )
+    const list = Array.isArray(got) ? got : ((got as any)?.tasks ?? [got])
+    const next = list.find((t: MioraTask) => t?.task_id === cur.task_id) ?? list[0]
+    if (!next) throw new Error('生图任务查询返回空')
+    cur = next
+  }
+  return cur
+}
+
+/** 把上游 `ImagesOptions`（只有 aspectRatio/size）转成 miora 的 params */
+function buildImageParams(context: ImagesContext, options?: ImagesOptions) {
+  const prompt = context.input
+    .filter((b): b is TextContent => b.type === 'text')
+    .map((b) => b.text)
+    .join('\n')
+    .trim()
+  const params: Record<string, unknown> = { prompt }
+  const opt = options as Record<string, unknown> | undefined
+  if (typeof opt?.aspectRatio === 'string' && opt.aspectRatio) params.aspect_ratio = opt.aspectRatio
+  if (typeof opt?.size === 'string' && opt.size) params.resolution = opt.size
+  return params
+}
+
+/** 把任务产物抓成 pi 的 ImageContent（base64）；非图片或已过期则跳过 */
+async function artifactsToBlocks(
+  task: MioraTask,
+  signal?: AbortSignal,
+  fetchFn: FetchLike = fetch as unknown as FetchLike
+): Promise<ImageContent[]> {
+  const blocks: ImageContent[] = []
+  for (const a of task.artifacts ?? []) {
+    if (a.kind !== 'image' || !a.url || a.expired) continue
+    const res = await fetchFn(a.url, { signal })
+    if (!res.ok) throw new Error(`下载生成结果失败（HTTP ${res.status}）`)
+    const buf = Buffer.from(await res.arrayBuffer())
+    blocks.push({
+      type: 'image',
+      data: buf.toString('base64'),
+      mimeType: a.mime_type || res.headers.get('content-type')?.split(';')[0] || 'image/png'
+    })
+  }
+  return blocks
+}
+
+/**
+ * 调一次生图，返回 pi 的 AssistantImages。
+ * 与 pi 的约定一致：不抛错，失败写进 stopReason/errorMessage。
+ */
+export async function generateImagesWith(
+  deps: { accessToken: string; server: ServerInfo; modelId: string },
+  context: ImagesContext,
+  options?: ImagesOptions,
+  signal?: AbortSignal,
+  fetchFn?: FetchLike
+): Promise<AssistantImages> {
+  const { accessToken, server, modelId } = deps
+  const base: AssistantImages = {
+    api: 'miora-media',
+    provider: 'codebuddy',
+    model: modelId,
+    output: [],
+    stopReason: 'error',
+    timestamp: Date.now()
+  }
+  try {
+    const params = buildImageParams(context, options)
+    if (!params.prompt) return { ...base, stopReason: 'error', errorMessage: '缺少 prompt' }
+    const idempotencyKey = `${modelId}-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`
+    const submitted = await mioraCall<MioraTask>(
+      accessToken,
+      server,
+      '/tasks',
+      {
+        method: 'POST',
+        body: { capability: IMAGE_CAPABILITY, model: modelId, params }
+      },
+      signal,
+      { 'Idempotency-Key': idempotencyKey.slice(0, 64) },
+      fetchFn
+    )
+    const finished = await waitForTask(accessToken, server, submitted, signal, fetchFn)
+    if (finished.status !== 'succeeded') {
+      return {
+        ...base,
+        stopReason: signal?.aborted ? 'aborted' : 'error',
+        errorMessage: finished.error?.message || `生图任务 ${finished.status}`
+      }
+    }
+    const output = await artifactsToBlocks(finished, signal, fetchFn)
+    return { ...base, output, stopReason: 'stop' }
+  } catch (e) {
+    const aborted = signal?.aborted === true || (e instanceof Error && e.message === 'aborted')
+    return {
+      ...base,
+      stopReason: aborted ? 'aborted' : 'error',
+      errorMessage: e instanceof Error ? e.message : String(e)
+    }
+  }
+}

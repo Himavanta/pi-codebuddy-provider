@@ -32,6 +32,12 @@ import {
   DISCOVERY_CACHE_TTL_MS
 } from './config.ts'
 import { buildRequestHeaders, buildAuthHeaders } from './headers.ts'
+import {
+  fetchImageModels,
+  generateImagesWith,
+  MIORA_PREFIX,
+  type MioraImageModel
+} from './image-gen.ts'
 import { resolveIdentity, decodeJwtPayload } from './jwt.ts'
 import { createLogger } from './log.ts'
 import { LRUMap } from './lru.ts'
@@ -46,6 +52,9 @@ import {
   type RemoteModel
 } from './models.ts'
 import { createCodebuddyStreamSimple } from './stream.ts'
+
+/** pi 的 image 模型用这个自定义 api 名（用于 provider 的 images 表索引） */
+const MIORA_IMAGE_API = 'miora-media'
 
 export default async function codebuddyExtension(pi: ExtensionAPI) {
   const cfg = getConfig()
@@ -165,6 +174,36 @@ export default async function codebuddyExtension(pi: ExtensionAPI) {
   function modelsFromRemote(remote: RemoteModel[]) {
     return remote.map(remoteModelToPi)
   }
+  /** 生图模型（miora-media image.generate）：异步发现，未到位时为空数组 */
+  let imageModels: MioraImageModel[] = []
+
+  /** miora 模型 → pi 的 image 模型配置（不进 /model，只给 codemode 用） */
+  function toPiImageModels(list: MioraImageModel[]) {
+    return list.map((m) => ({
+      type: 'image' as const,
+      id: m.model_id,
+      name: m.label || m.model_id,
+      api: MIORA_IMAGE_API,
+      provider: PROVIDER_ID,
+      baseUrl: `${server.url}${MIORA_PREFIX}`,
+      input: ['text'] as ('text' | 'image')[],
+      output: ['image'] as ('text' | 'image')[],
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }
+    }))
+  }
+
+  /** 发现生图模型并重新注册（失败静默：chat 模型不受影响，只少生图能力） */
+  async function discoverImageModels(token: string): Promise<void> {
+    try {
+      const list = await fetchImageModels(token, server)
+      if (list.length === 0) return
+      imageModels = list
+      register(registeredModels)
+    } catch {
+      /* 生图是附加能力，失败不报错也不影响 chat */
+    }
+  }
+
   function fallbackModels() {
     return modelsFromRemote([DEFAULT_MODEL])
   }
@@ -229,8 +268,25 @@ export default async function codebuddyExtension(pi: ExtensionAPI) {
       // 认证统一由 auth-fetch 拦截器注入（oauth 双头身份 + api 双头 key）；
       // apiKey 仅作为 OpenAI client 的占位（拦截器会覆写 Authorization）
       apiKey: cfg.apiKey || 'not-used',
-      models,
+      // 生图模型与 chat 模型共用一个 provider，靠 type 区分。
+      // pi 的 image 模型不出现在 /model，只能在 codemode 里经 models.generateImages 调。
+      models: [...models, ...toPiImageModels(imageModels)],
       streamSimple,
+      images: {
+        [MIORA_IMAGE_API]: {
+          generateImages: (model, context, options) =>
+            generateImagesWith(
+              {
+                accessToken: syncSnapshot.value?.access ?? '',
+                server,
+                modelId: model.id
+              },
+              context,
+              options,
+              options?.signal
+            )
+        }
+      },
       oauth: {
         name: 'CodeBuddy (IOA)',
         async login(callbacks: OAuthLoginCallbacks): Promise<OAuthCredentials> {
@@ -309,7 +365,11 @@ export default async function codebuddyExtension(pi: ExtensionAPI) {
   pi.on('session_start', (_event, ctx) => {
     logger.bindUI(ctx.hasUI ? ctx.ui : undefined)
     const token = syncSnapshot.value?.access
-    if (token) void discoverAndReregister(token)
+    if (token) {
+      void discoverAndReregister(token)
+      // 生图是附加能力：独立发现，失败不影响 chat（见 discoverImageModels）
+      void discoverImageModels(token)
+    }
   })
   // 会话结束：ctx 在 reload/会话替换后失效，不能继续持有。
   // 加代次是为了让此前发起的后台发现作废（否则它的结果会落到新会话里）。

@@ -1,0 +1,195 @@
+// 生图：miora-media 服务对接
+//
+// 端点是 {server}/miora/v1，响应结构来自 2026-12-15 实测：
+//   GET  /capabilities        → data.capabilities[].models[]（image.generate 4 个）
+//   POST /tasks               → data 直接是一个 task（succeeded 时带 artifacts）
+//   POST /tasks/batch-get     → data.tasks[]
+// 生成是异步任务；但实测同步路径（小图）首次提交就 succeeded。
+
+import { describe, it, expect, vi } from 'vite-plus/test'
+
+import { IMAGE_CAPABILITY, fetchImageModels, generateImagesWith } from '../src/image-gen.ts'
+
+const SERVER = { url: 'https://cb.test', domain: 'www.codebuddy.cn' }
+
+/** 构造一个 Response，body 按 JSON 或文本 */
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'content-type': 'application/json' }
+  })
+}
+
+describe('fetchImageModels', () => {
+  it('取 image.generate 的模型清单', async () => {
+    const calls: string[] = []
+    const fetchMock = vi.fn(async (url: string) => {
+      calls.push(url)
+      return jsonResponse({
+        code: 0,
+        data: {
+          // video 放在前面：若不按 key 过滤会取错组
+          capabilities: [
+            { key: 'video.generate', models: [{ model_id: 'kling-video-v4' }] },
+            {
+              key: 'image.generate',
+              models: [
+                { model_id: 'hy-image-3.5', label: 'Hy Image 3.5' },
+                { model_id: 'kling-image-v4', label: 'Kling 4.0' }
+              ]
+            }
+          ]
+        }
+      })
+    })
+    const list = await fetchImageModels('tok', SERVER, undefined, fetchMock as any)
+    expect(list.map((m) => m.model_id)).toEqual(['hy-image-3.5', 'kling-image-v4'])
+    // 只应取 image.generate 那组，不能把 video 模型混进来
+    expect(list.some((m) => m.model_id.includes('video'))).toBe(false)
+    expect(calls[0]).toContain('/miora/v1/capabilities')
+  })
+
+  it('没有 image.generate 组 → 返回空数组', async () => {
+    const fetchMock = vi.fn(async () =>
+      jsonResponse({ code: 0, data: { capabilities: [{ key: 'video.generate', models: [] }] } })
+    )
+    expect(await fetchImageModels('tok', SERVER, undefined, fetchMock as any)).toEqual([])
+  })
+
+  it('code≠0 → 抛错', async () => {
+    const fetchMock = vi.fn(async () => jsonResponse({ code: 14003, msg: 'too many requests' }))
+    await expect(fetchImageModels('tok', SERVER, undefined, fetchMock as any)).rejects.toThrow(
+      'too many requests'
+    )
+  })
+})
+
+describe('generateImagesWith', () => {
+  it('成功：提交 → 直接 succeeded → 下载产物转 base64', async () => {
+    const calls: Array<{ url: string; body?: any }> = []
+    let phase = 0
+    const fetchMock = vi.fn(async (url: string, init?: any) => {
+      calls.push({ url, body: init?.body ? JSON.parse(init.body) : undefined })
+      if (url.endsWith('/miora/v1/tasks')) {
+        phase = 1
+        return jsonResponse({
+          code: 0,
+          data: {
+            task_id: 'mmt_1',
+            status: 'succeeded',
+            artifacts: [
+              {
+                kind: 'image',
+                url: 'https://cdn.test/a.png',
+                mime_type: 'image/png',
+                expired: false
+              }
+            ]
+          }
+        })
+      }
+      if (url.endsWith('/miora/v1/tasks/batch-get')) {
+        return jsonResponse({
+          code: 0,
+          data: { tasks: [{ task_id: 'mmt_1', status: 'succeeded' }] }
+        })
+      }
+      // 产物下载
+      return new Response(Buffer.from([1, 2, 3]), {
+        status: 200,
+        headers: { 'content-type': 'image/png' }
+      })
+    })
+
+    const r = await generateImagesWith(
+      { accessToken: 'tok', server: SERVER, modelId: 'hy-image-3.5' },
+      { input: [{ type: 'text', text: '一只猫' }] },
+      { aspectRatio: '1:1', size: '1K' } as any,
+      undefined,
+      fetchMock as any
+    )
+    expect(r.stopReason).toBe('stop')
+    expect(r.output).toHaveLength(1)
+    expect(r.output[0]).toMatchObject({ type: 'image', mimeType: 'image/png' })
+    expect((r.output[0] as any).data).toBe(Buffer.from([1, 2, 3]).toString('base64'))
+    expect(r.api).toBe('miora-media')
+    expect(r.provider).toBe('codebuddy')
+    expect(r.timestamp).toBeGreaterThan(0)
+    // 提交体应带 capability / model / params（aspect_ratio / resolution 已映射）
+    const submit = calls.find((c) => c.url.endsWith('/miora/v1/tasks'))
+    expect(submit?.body).toMatchObject({
+      capability: IMAGE_CAPABILITY,
+      model: 'hy-image-3.5',
+      params: { prompt: '一只猫', aspect_ratio: '1:1', resolution: '1K' }
+    })
+    expect(phase).toBe(1)
+  })
+
+  it('缺少 prompt → 直接 error 且不打请求', async () => {
+    const fetchMock = vi.fn()
+    const r = await generateImagesWith(
+      { accessToken: 'tok', server: SERVER, modelId: 'hy-image-3.5' },
+      { input: [] },
+      undefined,
+      undefined,
+      fetchMock as any
+    )
+    expect(r.stopReason).toBe('error')
+    expect(r.errorMessage).toContain('prompt')
+    expect(fetchMock).not.toHaveBeenCalled()
+  })
+
+  it('任务 failed → error 且带上游 message', async () => {
+    const fetchMock = vi.fn(async (url: string) => {
+      if (url.endsWith('/tasks')) {
+        return jsonResponse({
+          code: 0,
+          data: { task_id: 'mmt_2', status: 'failed', error: { message: '内容审核未通过' } }
+        })
+      }
+      return jsonResponse({ code: 0, data: { tasks: [] } })
+    })
+    const r = await generateImagesWith(
+      { accessToken: 'tok', server: SERVER, modelId: 'hy-image-3.5' },
+      { input: [{ type: 'text', text: 'x' }] },
+      undefined,
+      undefined,
+      fetchMock as any
+    )
+    expect(r.stopReason).toBe('error')
+    expect(r.errorMessage).toBe('内容审核未通过')
+  })
+
+  it('提交 HTTP 非 2xx → error 而不抛错（pi 约定）', async () => {
+    const fetchMock = vi.fn(async () =>
+      jsonResponse({ code: 14003, msg: 'too many requests' }, 429)
+    )
+    const r = await generateImagesWith(
+      { accessToken: 'tok', server: SERVER, modelId: 'hy-image-3.5' },
+      { input: [{ type: 'text', text: 'x' }] },
+      undefined,
+      undefined,
+      fetchMock as any
+    )
+    expect(r.stopReason).toBe('error')
+    expect(r.errorMessage).toContain('too many requests')
+  })
+
+  it('signal 已 abort → stopReason = aborted', async () => {
+    const ac = new AbortController()
+    ac.abort()
+    // 真实 fetch 在 signal 已 abort 时会立即 reject
+    const fetchMock = vi.fn(async () => {
+      if (ac.signal.aborted) throw new Error('aborted')
+      return jsonResponse({ code: 0, data: { task_id: 't', status: 'succeeded' } })
+    })
+    const r = await generateImagesWith(
+      { accessToken: 'tok', server: SERVER, modelId: 'hy-image-3.5' },
+      { input: [{ type: 'text', text: 'x' }] },
+      undefined,
+      ac.signal,
+      fetchMock as any
+    )
+    expect(r.stopReason).toBe('aborted')
+  })
+})
