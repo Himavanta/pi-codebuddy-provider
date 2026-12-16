@@ -429,14 +429,16 @@ export default async function codebuddyExtension(pi: ExtensionAPI) {
     }
   })
 
-  // --- video_generate：用 miora-media 生成视频（text 模式）---
+  // --- video_generate：用 miora-media 生成视频（text / frames / reference 三种模式）---
   // pi 1.10.0 无 video 模型类型，视频生成以工具暴露；不依赖 pi-video-gen 等第三方插件。
   pi.registerTool({
     name: 'video_generate',
     label: 'Video Generate',
     description:
-      '用 CodeBuddy 生成一段视频（文生视频）。异步任务，通常 1~3 分钟；' +
-      '生成后保存为 mp4 并返回本地文件路径。',
+      '用 CodeBuddy 生成一段视频。支持三种模式：纯文本（text）、首尾帧（frames，' +
+      '给 firstFrame/lastFrame 图片路径）、参考素材（reference，给 referenceImages/' +
+      'referenceVideos/referenceAudios 路径数组）。异步任务，通常 1~3 分钟；' +
+      '生成后保存为 mp4 并返回本地文件路径。首尾帧只有部分模型支持。',
     promptSnippet: 'generate a video clip with CodeBuddy',
     parameters: Type.Object({
       prompt: Type.String({ description: '视频内容的英文描述，越具体越好' }),
@@ -446,6 +448,23 @@ export default async function codebuddyExtension(pi: ExtensionAPI) {
       ),
       resolution: Type.Optional(Type.String({ description: '清晰度，如 480P / 720P / 1080P' })),
       aspectRatio: Type.Optional(Type.String({ description: '画面比例，如 16:9 / 9:16 / 1:1' })),
+      firstFrame: Type.Optional(
+        Type.String({ description: '首帧：图片文件路径或 data URL（frames 模式）' })
+      ),
+      lastFrame: Type.Optional(
+        Type.String({ description: '尾帧：图片文件路径或 data URL；与首帧同用（frames 模式）' })
+      ),
+      referenceImages: Type.Optional(
+        Type.Array(Type.String(), {
+          description: '参考图：文件路径或 data URL 数组（reference 模式）'
+        })
+      ),
+      referenceVideos: Type.Optional(
+        Type.Array(Type.String(), { description: '参考视频：文件路径数组（reference 模式）' })
+      ),
+      referenceAudios: Type.Optional(
+        Type.Array(Type.String(), { description: '参考音频：文件路径数组（reference 模式）' })
+      ),
       outputDir: Type.Optional(Type.String({ description: '产物保存目录；缺省 generated-videos/' }))
     }),
     execute: async (toolCallId, params, signal, onUpdate, ctx) => {
@@ -468,6 +487,11 @@ export default async function codebuddyExtension(pi: ExtensionAPI) {
           ...(typeof params.seconds === 'number' ? { seconds: params.seconds } : {}),
           ...(params.resolution ? { resolution: params.resolution } : {}),
           ...(params.aspectRatio ? { aspectRatio: params.aspectRatio } : {}),
+          ...(params.firstFrame ? { firstFrame: params.firstFrame } : {}),
+          ...(params.lastFrame ? { lastFrame: params.lastFrame } : {}),
+          ...(params.referenceImages?.length ? { referenceImages: params.referenceImages } : {}),
+          ...(params.referenceVideos?.length ? { referenceVideos: params.referenceVideos } : {}),
+          ...(params.referenceAudios?.length ? { referenceAudios: params.referenceAudios } : {}),
           ...(params.outputDir
             ? { outputDir: params.outputDir }
             : { outputDir: join(ctx.cwd, 'generated-videos') })

@@ -12,12 +12,22 @@
 //   type: "text" | "frames" | "reference"
 //   prompt / seconds / resolution / aspect_ratio / audio / watermark
 //   first_frame / last_frame / reference_images / reference_videos / reference_audios
-// 本模块先实现 text 模式；frames / reference 模式需先经 /uploads 上传，暂未做。
+// 三种模式都已实现：text（文生视频）、frames（首尾帧，输入是图片）、
+// reference（参考图 / 视频 / 音频）。帧与参考素材接受文件路径或 data URL，
+// 经 /uploads 上传后以 file_key 提交。
+import { readFile } from 'node:fs/promises'
 import { mkdir, writeFile } from 'node:fs/promises'
-import { join } from 'node:path'
+import { extname, join } from 'node:path'
 
 import type { ServerInfo } from './config.ts'
-import { mioraCall, sleep, TERMINAL, type FetchLike, type MioraTask } from './image-gen.ts'
+import {
+  mioraCall,
+  sleep,
+  TERMINAL,
+  uploadReference,
+  type FetchLike,
+  type MioraTask
+} from './image-gen.ts'
 
 export interface VideoGenParams {
   prompt: string
@@ -25,8 +35,24 @@ export interface VideoGenParams {
   seconds?: number
   resolution?: string
   aspectRatio?: string
+  /** 首帧（frames 模式）：图片文件路径或 data URL */
+  firstFrame?: string
+  /** 尾帧（frames 模式）：图片文件路径或 data URL；需与首帧同用 */
+  lastFrame?: string
+  /** 参考图（reference 模式）：文件路径或 data URL 数组 */
+  referenceImages?: string[]
+  /** 参考视频：文件路径或 data URL 数组 */
+  referenceVideos?: string[]
+  /** 参考音频：文件路径或 data URL 数组 */
+  referenceAudios?: string[]
   /** 产物保存目录；缺省用当前工作目录下的 generated-videos/ */
   outputDir?: string
+}
+
+/** 参考素材的解析结果 */
+interface MediaInput {
+  data: string
+  mimeType: string
 }
 
 export interface VideoGenResult {
@@ -109,7 +135,7 @@ export async function generateVideoWith(
 ): Promise<{ ok: true; result: VideoGenResult } | { ok: false; error: string }> {
   const { accessToken, server } = deps
   try {
-    const taskParams = buildVideoTaskParams(params)
+    const taskParams = await buildVideoTaskParams(params, { accessToken, server }, signal, fetchFn)
     const submitted = await submitVideoTask(
       { accessToken, server, model: params.model },
       taskParams,
@@ -142,16 +168,115 @@ function videoResultOf(task: MioraTask, fallbackModel: string | undefined, path:
   }
 }
 
-/** 组装 text 模式的视频任务 params（/capabilities 的 params_schema） */
-function buildVideoTaskParams(params: VideoGenParams): Record<string, unknown> {
-  const body: Record<string, unknown> = { type: 'text', prompt: params.prompt }
+/** 扩展名 → mime（客户端同款映射 + 图片格式） */
+function mimeOf(path: string): string {
+  const ext = extname(path).toLowerCase()
+  const map: Record<string, string> = {
+    '.png': 'image/png',
+    '.jpg': 'image/jpeg',
+    '.jpeg': 'image/jpeg',
+    '.bmp': 'image/bmp',
+    '.webp': 'image/webp',
+    '.gif': 'image/gif',
+    '.heic': 'image/heic',
+    '.heif': 'image/heif',
+    '.tiff': 'image/tiff',
+    '.tif': 'image/tiff',
+    '.mp4': 'video/mp4',
+    '.mov': 'video/quicktime',
+    '.mp3': 'audio/mpeg',
+    '.wav': 'audio/wav'
+  }
+  return map[ext] ?? 'application/octet-stream'
+}
+
+/** 把「文件路径或 data URL」解析成 { data(base64), mimeType } */
+async function resolveMediaInput(input: string): Promise<MediaInput> {
+  const m = /^data:([^;]+);base64,(.+)$/.exec(input)
+  if (m) return { data: m[2], mimeType: m[1] }
+  const buf = await readFile(input)
+  return { data: buf.toString('base64'), mimeType: mimeOf(input) }
+}
+
+/** 解析并上传一组素材，返回 file_key 数组（跳过空项） */
+async function uploadMediaList(
+  deps: { accessToken: string; server: ServerInfo },
+  inputs: string[] | undefined,
+  signal?: AbortSignal,
+  fetchFn?: FetchLike
+): Promise<Array<{ file_key: string }>> {
+  if (!inputs?.length) return []
+  return Promise.all(
+    inputs.map(async (input) => {
+      const media = await resolveMediaInput(input)
+      const file_key = await uploadReference(deps, media, signal, fetchFn)
+      return { file_key }
+    })
+  )
+}
+
+/** 组装视频任务 params：type 按客户端同款优先级推断（frames > reference > text） */
+async function buildVideoTaskParams(
+  params: VideoGenParams,
+  deps: { accessToken: string; server: ServerInfo },
+  signal?: AbortSignal,
+  fetchFn?: FetchLike
+): Promise<Record<string, unknown>> {
+  const hasFrames = Boolean(params.firstFrame || params.lastFrame)
+  const hasRefs = Boolean(
+    params.referenceImages?.length ||
+    params.referenceVideos?.length ||
+    params.referenceAudios?.length
+  )
+  const body: Record<string, unknown> = {
+    type: hasFrames ? 'frames' : hasRefs ? 'reference' : 'text',
+    prompt: params.prompt
+  }
   if (typeof params.seconds === 'number' && params.seconds >= 1) body.seconds = params.seconds
   if (typeof params.resolution === 'string' && params.resolution)
     body.resolution = params.resolution
   if (typeof params.aspectRatio === 'string' && params.aspectRatio) {
     body.aspect_ratio = params.aspectRatio
   }
+  await addFrames(body, params, deps, signal, fetchFn)
+  await addReferences(body, params, deps, signal, fetchFn)
   return body
+}
+
+/** 上传首 / 尾帧并以 file_key 写入 first_frame / last_frame */
+async function addFrames(
+  body: Record<string, unknown>,
+  params: VideoGenParams,
+  deps: { accessToken: string; server: ServerInfo },
+  signal?: AbortSignal,
+  fetchFn?: FetchLike
+): Promise<void> {
+  for (const key of ['firstFrame', 'lastFrame'] as const) {
+    const input = params[key]
+    if (!input) continue
+    const media = await resolveMediaInput(input)
+    const file_key = await uploadReference(deps, media, signal, fetchFn)
+    body[key === 'firstFrame' ? 'first_frame' : 'last_frame'] = { file_key }
+  }
+}
+
+/** 上传参考图 / 视频 / 音频并写入 reference_*（空数组不写） */
+async function addReferences(
+  body: Record<string, unknown>,
+  params: VideoGenParams,
+  deps: { accessToken: string; server: ServerInfo },
+  signal?: AbortSignal,
+  fetchFn?: FetchLike
+): Promise<void> {
+  const groups: Array<[keyof VideoGenParams, string]> = [
+    ['referenceImages', 'reference_images'],
+    ['referenceVideos', 'reference_videos'],
+    ['referenceAudios', 'reference_audios']
+  ]
+  for (const [src, dst] of groups) {
+    const list = await uploadMediaList(deps, params[src] as string[] | undefined, signal, fetchFn)
+    if (list.length > 0) body[dst] = list
+  }
 }
 
 /** 提交视频任务，返回初态 task */

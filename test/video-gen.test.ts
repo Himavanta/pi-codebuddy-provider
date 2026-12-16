@@ -182,3 +182,149 @@ describe('generateVideoWith', () => {
     expect(r.result.path.startsWith('/tmp/vtest-out/')).toBe(true)
   }, 30_000)
 })
+
+describe('video_generate · frames 模式（首尾帧）', () => {
+  function mockUpload() {
+    const calls: Array<{ url: string; body?: any }> = []
+    let uploadSeq = 0
+    const fetchMock = vi.fn(async (url: string, init?: any) => {
+      calls.push({ url, body: typeof init?.body === 'string' ? JSON.parse(init.body) : undefined })
+      if (url.endsWith('/miora/v1/uploads')) {
+        uploadSeq++
+        return jsonResponse({
+          code: 0,
+          data: {
+            file_key: `fk-${uploadSeq}`,
+            reused: false,
+            upload: { url: `https://cos.test/p${uploadSeq}`, method: 'PUT', headers: {} }
+          }
+        })
+      }
+      if (url.startsWith('https://cos.test/')) return new Response('', { status: 200 })
+      if (url.endsWith('/miora/v1/tasks')) {
+        return jsonResponse({
+          code: 0,
+          data: {
+            task_id: 'vt_f',
+            status: 'succeeded',
+            artifacts: [{ kind: 'video', url: 'https://cdn.test/v.mp4', mime_type: 'video/mp4' }]
+          }
+        })
+      }
+      return new Response(Buffer.from('v'), { status: 200 })
+    })
+    return { calls, fetchMock }
+  }
+
+  it('firstFrame + lastFrame → type=frames 且两帧都上传为 file_key', async () => {
+    const { calls, fetchMock } = mockUpload()
+    const r = await generateVideoWith(
+      { accessToken: 'tok', server: SERVER },
+      {
+        prompt: 'animate',
+        firstFrame: 'data:image/png;base64,QUJD',
+        lastFrame: 'data:image/png;base64,REVG',
+        outputDir: '/tmp/vf1'
+      },
+      undefined,
+      fetchMock as any
+    )
+    expect(r.ok).toBe(true)
+    const submit = calls.find((c) => c.url.endsWith('/miora/v1/tasks'))
+    expect(submit?.body.params.type).toBe('frames')
+    expect(submit?.body.params.first_frame).toEqual({ file_key: 'fk-1' })
+    expect(submit?.body.params.last_frame).toEqual({ file_key: 'fk-2' })
+    // 两次 /uploads
+    expect(calls.filter((c) => c.url.endsWith('/uploads')).length).toBe(2)
+  }, 30_000)
+
+  it('只给 firstFrame 也能走 frames（客户端同款：first||last 任一即 frames）', async () => {
+    const { calls, fetchMock } = mockUpload()
+    await generateVideoWith(
+      { accessToken: 'tok', server: SERVER },
+      { prompt: 'x', firstFrame: 'data:image/png;base64,QUJD', outputDir: '/tmp/vf2' },
+      undefined,
+      fetchMock as any
+    )
+    const submit = calls.find((c) => c.url.endsWith('/miora/v1/tasks'))
+    expect(submit?.body.params.type).toBe('frames')
+    expect(submit?.body.params.first_frame).toEqual({ file_key: 'fk-1' })
+    expect('last_frame' in (submit?.body.params ?? {})).toBe(false)
+  }, 30_000)
+})
+
+describe('video_generate · reference 模式（参考素材）', () => {
+  function mockUpload() {
+    const calls: Array<{ url: string; body?: any }> = []
+    let uploadSeq = 0
+    const fetchMock = vi.fn(async (url: string, init?: any) => {
+      calls.push({ url, body: typeof init?.body === 'string' ? JSON.parse(init.body) : undefined })
+      if (url.endsWith('/miora/v1/uploads')) {
+        uploadSeq++
+        return jsonResponse({
+          code: 0,
+          data: { file_key: `fk-${uploadSeq}`, reused: true }
+        })
+      }
+      if (url.endsWith('/miora/v1/tasks')) {
+        return jsonResponse({
+          code: 0,
+          data: {
+            task_id: 'vt_r',
+            status: 'succeeded',
+            artifacts: [{ kind: 'video', url: 'https://cdn.test/v.mp4', mime_type: 'video/mp4' }]
+          }
+        })
+      }
+      return new Response(Buffer.from('v'), { status: 200 })
+    })
+    return { calls, fetchMock }
+  }
+
+  it('三类参考素材都上传并按组写入 reference_*', async () => {
+    const { writeFileSync, mkdtempSync } = await import('node:fs')
+    const { tmpdir } = await import('node:os')
+    const { join } = await import('node:path')
+    const dir = mkdtempSync(join(tmpdir(), 'vref-'))
+    const mp4 = join(dir, 'ref.mp4')
+    const mp3 = join(dir, 'ref.mp3')
+    writeFileSync(mp4, 'fake-mp4')
+    writeFileSync(mp3, 'fake-mp3')
+    const { calls, fetchMock } = mockUpload()
+    await generateVideoWith(
+      { accessToken: 'tok', server: SERVER },
+      {
+        prompt: 'mix',
+        referenceImages: ['data:image/png;base64,QQ=='],
+        referenceVideos: [mp4],
+        referenceAudios: [mp3],
+        outputDir: '/tmp/vr1'
+      },
+      undefined,
+      fetchMock as any
+    )
+    const submit = calls.find((c) => c.url.endsWith('/miora/v1/tasks'))
+    expect(submit?.body.params.type).toBe('reference')
+    expect(submit?.body.params.reference_images).toEqual([{ file_key: 'fk-1' }])
+    expect(submit?.body.params.reference_videos).toEqual([{ file_key: 'fk-2' }])
+    expect(submit?.body.params.reference_audios).toEqual([{ file_key: 'fk-3' }])
+    expect(calls.filter((c) => c.url.endsWith('/uploads')).length).toBe(3)
+  }, 30_000)
+
+  it('frames 优先于 reference（客户端同款优先级）', async () => {
+    const { calls, fetchMock } = mockUpload()
+    await generateVideoWith(
+      { accessToken: 'tok', server: SERVER },
+      {
+        prompt: 'x',
+        firstFrame: 'data:image/png;base64,QQ==',
+        referenceImages: ['data:image/png;base64,Qg=='],
+        outputDir: '/tmp/vr2'
+      },
+      undefined,
+      fetchMock as any
+    )
+    const submit = calls.find((c) => c.url.endsWith('/miora/v1/tasks'))
+    expect(submit?.body.params.type).toBe('frames')
+  }, 30_000)
+})
