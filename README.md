@@ -112,9 +112,11 @@ const r2 = await models.generateImages(
 > 用 video_generate 生成一段 4 秒的红球弹跳视频，480P
 
 参数：`prompt`（必填）/ `model`（缺省用默认）/ `seconds` / `resolution` /
-`aspectRatio` / `outputDir`（缺省 `generated-videos/`）。生成是异步任务
-（约 1~3 分钟），产物保存为本地 mp4 并返回路径。仅支持文生视频；首尾帧与
-参考图/视频/音频模式未实现。可用 `/codebuddy-videos` 查看 7 个已缓存的模型。
+`aspectRatio` / `outputDir`（缺省 `generated-videos/`），以及 frames /
+reference 模式可选：`firstFrame` / `lastFrame`（图片路径或 data URL）、
+`referenceImages` / `referenceVideos` / `referenceAudios`（路径数组）。
+生成是异步任务（约 1~3 分钟），产物保存为本地 mp4 并返回路径。
+可用 `/codebuddy-videos` 查看 7 个已缓存的模型。
 
 ### 指定任意模型
 
