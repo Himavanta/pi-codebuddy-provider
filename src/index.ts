@@ -162,6 +162,23 @@ export default async function codebuddyExtension(pi: ExtensionAPI) {
     })
   }
 
+  /**
+   * 取当前可用的 oauth access token；快照过期时先用 refresh token 换新。
+   *
+   * 为什么必须在这里处理过期：chat 请求走 auth-fetch 拦截器，401 会自动刷新兜底；
+   * 但 discovery（/v3/config）与生图 / 视频调用不经拦截器，直接用快照 token 打，
+   * 过期只会得到 401 并误报「登录已失效，请重新登录」。refreshLock 保证并发单飞。
+   */
+  async function freshAccessToken(): Promise<string | undefined> {
+    const snap = syncSnapshot.value
+    if (!snap?.access) return undefined
+    if (snap.expires > Date.now()) return snap.access
+    const state = credToAuthState(snap)
+    if (!state || state.type !== 'oauth') return snap.access
+    const next = await refreshAndPersist(state)
+    return next?.type === 'oauth' ? next.access : snap.access
+  }
+
   // --- auth-fetch 拦截器 + streamSimple wrapper ---
   const authFetch = createAuthFetch({
     getAuth: async () => effectiveAuth(credToAuthState(syncSnapshot.value), cfg),
@@ -198,10 +215,11 @@ export default async function codebuddyExtension(pi: ExtensionAPI) {
   /** 发现生图 / 生视频模型并重新注册（失败静默：chat 模型不受影响） */
   async function discoverMediaModels(token: string): Promise<void> {
     try {
+      const fresh = await freshAccessToken()
       // 两类共用同一份 /capabilities 响应，但各自独立 try（一个失败不影响另一个）
       const [images, videos] = await Promise.all([
-        fetchImageModels(token, server).catch(() => []),
-        fetchVideoModels(token, server).catch(() => [])
+        fetchImageModels(fresh ?? token, server).catch(() => []),
+        fetchVideoModels(fresh ?? token, server).catch(() => [])
       ])
       if (images.length > 0) {
         imageModels = images
@@ -263,9 +281,11 @@ export default async function codebuddyExtension(pi: ExtensionAPI) {
 
   // 主动发现 + 重注册（registerProvider 可随时调用并立即生效）
   // 返回 false 表示发现降级：保留现有 registeredModels 与磁盘缓存
-  async function discoverAndReregister(token: string, gen = sessionGen): Promise<boolean> {
+  async function discoverAndReregister(gen = sessionGen): Promise<boolean> {
     try {
-      const models = await discoverModels(token)
+      const fresh = await freshAccessToken()
+      if (!fresh) return false
+      const models = await discoverModels(fresh)
       if (!models || gen !== sessionGen) return false
       registeredModels = models
       register(models)
@@ -324,7 +344,7 @@ export default async function codebuddyExtension(pi: ExtensionAPI) {
           const cred = tokenPairToCred(tok, '')
           await persistSnapshot(cred)
           // 登录后立即发现模型并重注册（Pi 的 credential-change refresh 走 allowNetwork:false，不触发网络发现）
-          void discoverAndReregister(cred.access)
+          void discoverAndReregister()
           return cred
         },
         async refreshToken(credentials: OAuthCredentials): Promise<OAuthCredentials> {
@@ -378,7 +398,7 @@ export default async function codebuddyExtension(pi: ExtensionAPI) {
   // 返回前退出，缓存永远写不进（pi 会等待异步 factory，见 extensions.md）。
   // 有缓存则立即返回、不阻塞启动，交给下面的 session_start 后台刷新。
   if (startupToken && cachedModels.length === 0) {
-    await discoverAndReregister(startupToken)
+    await discoverAndReregister()
   }
   if (mode === 'api' && !cfg.apiKey) {
     logger.warn('api key mode requested but no key found — set CODEBUDDY_API_KEY')
@@ -395,7 +415,7 @@ export default async function codebuddyExtension(pi: ExtensionAPI) {
     logger.bindUI(ctx.hasUI ? ctx.ui : undefined)
     const token = syncSnapshot.value?.access
     if (token) {
-      void discoverAndReregister(token)
+      void discoverAndReregister()
       // 多模态是附加能力：独立发现，失败不影响 chat（见 discoverMediaModels）
       void discoverMediaModels(token)
     }
